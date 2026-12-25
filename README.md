@@ -766,8 +766,11 @@ Notes on how it treats your files, since they hold every credential you have:
 - **A key is shown once, when it is created.** After that only a prefix. Rotate
   rather than recover.
 - **Credentials render masked** in the settings editor; leave the mask alone to
-  keep the value on disk. Nothing already on disk is sent to the browser; a new
-  value you type comes back once, in the confirmation form that applies it.
+  keep the value on disk. That holds if you add a comment beside it, move the
+  line or comment it out. A save is refused, with the setting named, if a mask
+  was altered or it is not clear which value it stands for. Nothing already on
+  disk is sent to the browser; a new value you type comes back once, in the
+  confirmation form that applies it.
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the
   address that made it, and counted in `notify_admin_changes_total`.
 

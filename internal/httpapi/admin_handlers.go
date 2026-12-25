@@ -234,11 +234,7 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		original, err := tomledit.Body(src, id)
-		if err != nil {
-			return nil, err
-		}
-		body, err = unmaskSecrets(body, original)
+		body, err := unmaskSecrets(body, src, id)
 		if err != nil {
 			return nil, err
 		}

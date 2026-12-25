@@ -548,8 +548,7 @@ type KeyLine struct {
 // they belong to is not finished until they are done.
 //
 // Spans have to cover the whole value or a caller that rewrites one will leave
-// the tail of the old value behind. For the dashboard's masking that tail is a
-// credential it just claimed to have hidden.
+// the tail of the old value behind.
 func logicalEnd(lines []line, i int) int {
 	end := lines[i].end
 	for j := i + 1; j < len(lines) && !lines[j].structural; j++ {
@@ -562,9 +561,7 @@ func logicalEnd(lines []line, i int) int {
 //
 // Structural is the operative word: a commented-out `# password = "..."` is
 // not an assignment, and neither is a line inside a multi-line string that
-// happens to contain an equals sign. The dashboard uses this to mask
-// credentials before putting a channel's settings in a browser, so a missed
-// line is a leaked password and a false positive is a corrupted script body.
+// happens to contain an equals sign.
 func KeyLines(body []byte) []KeyLine {
 	var out []KeyLine
 	lines := scan(body)
