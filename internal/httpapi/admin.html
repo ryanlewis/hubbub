@@ -376,7 +376,7 @@ label.grant:has(input:checked) .paused { color: inherit; }
 
   {{/* The blast radius of the Delete button below, spelled out before it is
        pressed rather than in the confirmation after. */}}
-  <p class="rel">{{if .Grantees}}Granted to {{range $i, $c := .Grantees}}{{if $i}}, {{end}}<b>{{$c}}</b>{{end}}.{{else if $.KeysFailed}}Who can send here is not known while keys.toml cannot be read.{{else}}No caller can send here yet.{{end}}</p>
+  <p class="rel">{{if .Grantees}}Granted to {{range $i, $c := .Grantees}}{{if $i}}, {{end}}<b>{{$c}}</b>{{end}}.{{else if or $.KeysFailed $.KeysBlank}}Who can send here is not known while keys.toml is blank or cannot be read.{{else}}No caller can send here yet.{{end}}</p>
 
   <div class="actions">
     <span class="grp">

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"regexp"
 	"slices"
@@ -147,7 +148,7 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 const maxFormMemory = 32 << 20
 
 // wholeForm parses the form before its handler reads anything from it, and
-// refuses one that did not arrive complete.
+// refuses one that did not arrive complete, or is something else.
 //
 // FormValue would drop that error and answer "" for every field, and some empty
 // fields are a choice: no ticked box on a grants form means no channels. The
@@ -161,9 +162,16 @@ func (s *Server) wholeForm(h http.HandlerFunc) http.HandlerFunc {
 		if err == nil {
 			err = r.ParseMultipartForm(maxFormMemory)
 		}
-		if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		if errors.Is(err, http.ErrNotMultipart) {
+			// ParseForm leaves a body of any other type unread, without an error.
+			ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if ct == "application/x-www-form-urlencoded" || r.ContentLength == 0 {
+				err = nil
+			}
+		}
+		if err != nil {
 			// The error stays out of the page: it can quote what was sent.
-			s.fail(w, r, errors.New("the form did not arrive complete, or was too large, so nothing was changed — reload the dashboard and try again"))
+			s.fail(w, r, errors.New("the form did not arrive complete, was too large or was not a form at all, so nothing was changed — reload the dashboard and try again"))
 			return
 		}
 		h(w, r)
@@ -184,8 +192,8 @@ type adminView struct {
 	// list would otherwise pass off as nothing being configured.
 	KeysBlank  error
 	ChansBlank error
-	// Set when the file could not be read, or keys.toml not parsed. Nothing is
-	// known of what is in it then, and an edit to it would be refused.
+	// Set when the file could not be read or does not load. An empty list says
+	// nothing about what is in it then, and an edit to it would be refused.
 	KeysFailed  bool
 	ChansFailed bool
 	Notice      string
@@ -323,6 +331,11 @@ func (s *Server) fillChannels(v *adminView) error {
 		if s.Admin.AllowExec || !adapter.IsExecutor(t) {
 			v.Types = append(v.Types, t)
 		}
+	}
+	// Last, so that the channels which were found are still shown. No edit to the
+	// file would be taken until it loads again.
+	if err := s.Admin.Channels.Validate(chSrc, s.Admin.Channels.Path); err != nil {
+		return fmt.Errorf("reading channels: %w", err)
 	}
 	return nil
 }

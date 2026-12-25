@@ -1097,7 +1097,7 @@ func TestOneFileInTroubleLeavesTheOtherEditable(t *testing.T) {
 		mustNotOffer string
 	}{
 		{"channels gone", gone, false, "reading channels", callerEdits, "/admin/channels"},
-		{"channels broken", broken, false, "", callerEdits, ""},
+		{"channels broken", broken, false, "reading channels", callerEdits, "/admin/channels"},
 		{"keys gone", gone, true, "reading keys", channelEdits, "/admin/callers"},
 		{"keys broken", broken, true, "reading keys", channelEdits, "/admin/callers"},
 	} {
@@ -1120,12 +1120,16 @@ func TestOneFileInTroubleLeavesTheOtherEditable(t *testing.T) {
 					t.Errorf("%s: %s, %s does not say what is wrong, or quotes the file", tc.name, e.action, what)
 				}
 				for _, claim := range []string{"No callers yet", "No channels yet", "No caller can send here yet"} {
-					if tc.keysHit != strings.HasPrefix(claim, "No channels") && tc.mustNotOffer != "" && strings.Contains(page, claim) {
+					if tc.keysHit != strings.HasPrefix(claim, "No channels") && strings.Contains(page, claim) {
 						t.Errorf("%s: %s, %s says %q of a file it could not read", tc.name, e.action, what, claim)
 					}
 				}
 			}
 			check("the page", page)
+			// The confirmation aside, one count: of what is in the other file.
+			if n := strings.Count(page, `<span class="count">`); n != 1 {
+				t.Errorf("%s: the page counts %d lists, want one", tc.name, n)
+			}
 			if _, ok := offered(page, tc.mustNotOffer); ok {
 				t.Errorf("%s: the page offers %s", tc.name, tc.mustNotOffer)
 			}
@@ -1151,6 +1155,94 @@ func TestOneFileInTroubleLeavesTheOtherEditable(t *testing.T) {
 			form.Set("etag", "stale")
 			check("a refusal", adminPost(t, s, e.action, adminEmail, form).Body.String())
 		}
+	}
+}
+
+// A file that parses and breaks a rule can be shown, though no edit to it is
+// taken until it loads again.
+func TestAChannelsFileThatDoesNotLoadIsShownWithItsError(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	writeFile(t, chansPath, read(t, chansPath)+"\n[other]\ntype = \"ntfy\"\ntopic = \"t\"\ntopik = \"t\"\n")
+	before := read(t, chansPath)
+	page := adminGet(t, s, "/admin", adminEmail).Body.String()
+	if !strings.Contains(page, "reading channels") || !strings.Contains(page, "topik") {
+		t.Error("the page does not say what is wrong with the file")
+	}
+	form, ok := offered(page, "/admin/channels/other/delete")
+	if !ok {
+		t.Fatal("the channel is missing from the page")
+	}
+	form.Set("confirm", "1")
+	if rec := adminPost(t, s, "/admin/channels/other/delete", adminEmail, form); rec.Code != http.StatusBadRequest || read(t, chansPath) != before {
+		t.Errorf("status %d, leaving:\n%s", rec.Code, read(t, chansPath))
+	}
+}
+
+// With keys.toml blank the hub goes on using the callers it had, so the page
+// cannot say that nobody may send.
+func TestABlankKeysFileIsNotNobody(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	writeFile(t, keysPath, "\n")
+	if page := adminGet(t, s, "/admin", adminEmail).Body.String(); strings.Contains(page, "No caller can send here yet") {
+		t.Error("the page says that no caller can send")
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) { b.reads++; return b.Reader.Read(p) }
+
+// Nobody gets a form parsed before they are known to be let in and on the
+// dashboard's own page.
+func TestAFormIsReadOnlyAfterItsSenderIsLetIn(t *testing.T) {
+	for _, path := range editPaths {
+		for _, tc := range []struct {
+			name, email, site string
+			status            int
+		}{
+			{"anonymous", "", "same-origin", http.StatusFound},
+			{"not on the list", "stranger@example.com", "same-origin", http.StatusForbidden},
+			{"from another site", adminEmail, "cross-site", http.StatusForbidden},
+		} {
+			s, _, _ := adminServer(t)
+			body := &countedBody{Reader: strings.NewReader(editForm(t, s, path).Encode())}
+			req := httptest.NewRequest(http.MethodPost, path, body)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("X-ExeDev-Email", tc.email)
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			rec := httptest.NewRecorder()
+			s.PublicMux().ServeHTTP(rec, req)
+			if rec.Code != tc.status || body.reads != 0 {
+				t.Errorf("%s, %s: status %d after %d reads, want %d and none", path, tc.name, rec.Code, body.reads, tc.status)
+			}
+		}
+	}
+}
+
+// A body that is not a form is no more read than one that is cut off, so its
+// fields are missing and not empty.
+func TestABodyThatIsNotAFormChangesNothing(t *testing.T) {
+	for _, path := range editPaths {
+		for _, contentType := range []string{"", "text/plain", "application/json", "multipart/mixed; boundary=x"} {
+			s, keysPath, chansPath := adminServer(t)
+			keys, chans := read(t, keysPath), read(t, chansPath)
+			form := editForm(t, s, path)
+			rec := adminPostRaw(s, path+"?"+form.Encode(), contentType, form.Encode())
+			if rec.Code != http.StatusBadRequest || !strings.Contains(banner(rec), "nothing was changed") {
+				t.Errorf("%s as %q: status %d, want a 400 that says nothing was changed", path, contentType, rec.Code)
+			}
+			if read(t, keysPath) != keys || read(t, chansPath) != chans {
+				t.Errorf("%s as %q: a config file changed", path, contentType)
+			}
+		}
+	}
+	// The one form with no fields.
+	s, _, _ := adminServer(t)
+	if rec := adminPostRaw(s, "/admin/channels/ntfy/test", "application/x-www-form-urlencoded", ""); rec.Code != http.StatusOK {
+		t.Errorf("a test send: status %d", rec.Code)
 	}
 }
 

@@ -82,13 +82,6 @@ func TestStaleETagIsRefusedAndFileUntouched(t *testing.T) {
 	}
 }
 
-func TestEmptyETagSkipsTheCheck(t *testing.T) {
-	f := newFile(t, "a = 1\n")
-	if _, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-}
-
 func TestInvalidResultIsRefusedAndFileUntouched(t *testing.T) {
 	f := newFile(t, "a = 1\n")
 	_, etag, _ := f.Read()
