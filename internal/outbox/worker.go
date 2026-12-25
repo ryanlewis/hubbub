@@ -59,6 +59,9 @@ type worker struct {
 	inFlight string             // spool file currently being delivered ("" when idle)
 	stuck    map[string]verdict // decided but un-removable: never re-send
 	hold     map[string]hold    // what each tried message is waiting for
+	park     hold               // what the whole channel is waiting for
+	limited  bool               // the last answer was a rate limit; see next
+	restored bool               // park has been read back from the spool
 	missing  bool               // the spool directory is gone, and that is logged
 	disowned bool               // the messages are someone else's now; see disown
 }
@@ -259,8 +262,8 @@ func (w *worker) run() {
 	}
 }
 
-// next picks the first eligible item in queue order and claims it as
-// in-flight, or returns how long to sleep until one becomes eligible. Holds
+// next picks an eligible item, as a rule the first in queue order, and claims it
+// as in-flight, or returns how long to sleep until one becomes eligible. Holds
 // w.mu for the scan so a concurrent enqueue can't evict what it just claimed.
 func (w *worker) next() (string, *Item, time.Duration) {
 	const idleWait = time.Second
@@ -281,8 +284,18 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	}
 	w.missing = false
 	w.pruneHoldLocked(names)
+	if !w.restored {
+		w.restoreParkLocked(names)
+		w.restored = true
+	}
 	wait := idleWait
 	now := time.Now()
+	parked := w.park.left(now)
+	var (
+		pick   string
+		pickIt *Item
+		tried  time.Time // when pick was last tried
+	)
 	for _, name := range names {
 		if _, decided := w.stuck[name]; decided {
 			continue
@@ -310,14 +323,47 @@ func (w *worker) next() (string, *Item, time.Duration) {
 			h = newHold(it.NotBefore, it.AttemptedAt)
 			w.hold[name] = h
 		}
-		if left := h.left(now); left > 0 {
+		left := h.left(now)
+		// A park holds back sends, not the expiry that process() applies.
+		if now.Sub(it.EnqueuedAt) <= w.opts.TTL {
+			left = max(left, parked)
+		}
+		if left > 0 {
 			wait = min(wait, left)
 			continue
 		}
-		w.inFlight = name
-		return name, it, 0
+		if pickIt == nil || h.set.Before(tried) {
+			pick, pickIt, tried = name, it, h.set
+		}
+		// Queue order, unless the last answer was a rate limit and the first in the
+		// queue has failed before that as well. Then the one tried longest ago gets
+		// the turn: a server can refuse some messages only, and the first of those
+		// would otherwise be the only one ever tried, parking the channel each time.
+		if !w.limited || pickIt.Attempts < 2 {
+			break
+		}
 	}
-	return "", nil, wait
+	if pickIt == nil {
+		return "", nil, wait
+	}
+	w.inFlight = pick
+	return pick, pickIt, 0
+}
+
+// restoreParkLocked reads back the park that an earlier run stored with the
+// messages that were refused. The one that lasts longest counts. Caller holds w.mu.
+func (w *worker) restoreParkLocked(names []string) {
+	now := time.Now()
+	for _, name := range names {
+		it, err := w.sp.load(name)
+		if err != nil || it.ParkedUntil.IsZero() {
+			continue // the scan that follows deals with what won't load
+		}
+		w.limited = true
+		if h := newHold(it.ParkedUntil, it.AttemptedAt); h.left(now) > w.park.left(now) {
+			w.park = h
+		}
+	}
 }
 
 // hold is a wait, over when it has been measured out or when the clock passes its
@@ -331,6 +377,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 type hold struct {
 	until time.Time // measured
 	clock time.Time // the date
+	set   time.Time // when the wait began, by the clock of that time
 }
 
 // newHold is a hold until notBefore, given what the clock said when that was set.
@@ -341,6 +388,7 @@ func newHold(notBefore, set time.Time) hold {
 	return hold{
 		until: now.Add(min(notBefore.Sub(now), notBefore.Sub(set))),
 		clock: notBefore.Round(0),
+		set:   set,
 	}
 }
 
@@ -408,6 +456,9 @@ func (w *worker) process(name string, it *Item) {
 	if w.ctx.Err() != nil {
 		return
 	}
+	w.mu.Lock()
+	w.limited = false // until the answer says otherwise
+	w.mu.Unlock()
 	attemptCtx, cancel := context.WithTimeout(w.sendCtx, w.opts.AttemptTimeout)
 	err := w.adapter.Load().a.Send(attemptCtx, it.Notification)
 	cancel()
@@ -442,25 +493,35 @@ func (w *worker) process(name string, it *Item) {
 		// "Retry-After: 0" or a date already past (a few seconds of clock skew
 		// is enough) would otherwise re-fire at DrainPace against the server
 		// that just throttled us.
+		//
+		// The limit is on the channel, not on this message, so everything waits:
+		// any other send would only press on it. No longer than the TTL, or a
+		// server could stop the channel for good.
 		it.Attempts++
-		floor := time.Now().Add(rateLimitFloor)
+		now := time.Now()
 		it.NotBefore = se.NotBefore
-		if it.NotBefore.Before(floor) {
+		if floor := now.Add(rateLimitFloor); it.NotBefore.Before(floor) {
 			it.NotBefore = floor
 		}
+		it.ParkedUntil = it.NotBefore
+		if limit := now.Add(w.opts.TTL); it.ParkedUntil.After(limit) {
+			it.ParkedUntil = limit
+		}
 		w.reschedule(name, it)
+		slog.Warn("rate limited; channel parked", "channel", w.channelID, "until", it.ParkedUntil, "reason", se.Reason)
 		w.metrics.Delivery(w.channelID, "rate_limited")
 
 	default: // retryable
 		it.Attempts++
 		it.NotBefore = time.Now().Add(backoff(it.Attempts))
+		it.ParkedUntil = time.Time{}
 		w.reschedule(name, it)
 		w.metrics.Delivery(w.channelID, "retry")
 	}
 }
 
 // reschedule caps an item's new not-before at its TTL deadline, records it in
-// memory and persists it.
+// memory and persists it, along with the park if the item carries one.
 //
 // The cap keeps the flat TTL enforceable. next() skips any item whose
 // not-before is still in the future, before process() ever reaches the TTL
@@ -480,6 +541,9 @@ func (w *worker) reschedule(name string, it *Item) {
 	it.AttemptedAt = time.Now()
 	w.mu.Lock()
 	w.hold[name] = newHold(it.NotBefore, it.AttemptedAt)
+	if !it.ParkedUntil.IsZero() {
+		w.park, w.limited = newHold(it.ParkedUntil, it.AttemptedAt), true
+	}
 	w.mu.Unlock()
 	switch err := w.sp.rewrite(name, it); {
 	case os.IsNotExist(err):

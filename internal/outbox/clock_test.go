@@ -41,29 +41,34 @@ func stepBack(t *testing.T, sp *spool, reqID string, d time.Duration) {
 }
 
 // clockForward sets the clock forward by d, as a running worker sees it.
-func clockForward(t *testing.T, w *worker, reqID string, d time.Duration) {
+func clockForward(t *testing.T, w *worker, d time.Duration) {
 	t.Helper()
-	stepBack(t, w.sp, reqID, -d)
-	file := requestFile(t, w.sp, reqID)
-	h, held := w.hold[file]
-	if !held {
-		return
+	for _, id := range requestIDs(t, w.sp) {
+		stepBack(t, w.sp, id, -d)
 	}
-	h.clock = h.clock.Add(-d)
-	if !measured(h.until) {
-		h.until = h.until.Add(-d)
+	step := func(h hold) hold {
+		h.clock = h.clock.Add(-d)
+		if !measured(h.until) {
+			h.until = h.until.Add(-d)
+		}
+		return h
 	}
-	w.hold[file] = h
+	for file, h := range w.hold {
+		w.hold[file] = step(h)
+	}
+	w.park = step(w.park)
 }
 
 // measured reports whether setting the clock leaves at alone.
 func measured(at time.Time) bool { return at != at.Round(0) }
 
-// passTime lets d go by for a held message, without the clock showing it.
-func passTime(w *worker, file string, d time.Duration) {
-	h := w.hold[file]
-	h.until = h.until.Add(-d)
-	w.hold[file] = h
+// passTime lets d go by for a running worker, without the clock showing it.
+func passTime(w *worker, d time.Duration) {
+	for file, h := range w.hold {
+		h.until = h.until.Add(-d)
+		w.hold[file] = h
+	}
+	w.park.until = w.park.until.Add(-d)
 }
 
 // restarted is a new worker on the spool of an earlier one.
@@ -146,8 +151,7 @@ func TestClockSetBackDoesNotStretchAHold(t *testing.T) {
 			w := attemptOnce(t, tc.verdict())
 			stepBack(t, w.sp, "r_1", 24*time.Hour)
 			wantHeldFor(t, w, tc.hold)
-			file := requestFile(t, w.sp, "r_1")
-			passTime(w, file, tc.hold)
+			passTime(w, tc.hold)
 			if _, it, _ := w.next(); it == nil {
 				t.Error("still held once its time was up")
 			}
@@ -187,35 +191,35 @@ func TestHoldRunsOnAcrossARestart(t *testing.T) {
 	stepBack(t, w.sp, "r_1", -30*time.Minute) // half an hour passes
 	next := restarted(t, w, &fakeAdapter{})
 	wantHeldFor(t, next, 10*time.Minute)
-	clockForward(t, next, "r_1", -time.Hour)
+	clockForward(t, next, -time.Hour)
 	wantHeldFor(t, next, 10*time.Minute)
 }
 
 // A machine without a clock battery starts in the past and is set right a little
 // later. By then the hold may be long over.
 func TestHoldFromAnEarlierRunEndsWhenTheClockIsCorrected(t *testing.T) {
-	start := func(t *testing.T) (*worker, string) {
+	start := func(t *testing.T) *worker {
 		w := attemptOnce(t, adapter.RateLimited(time.Now().Add(40*time.Minute), "429"))
 		stepBack(t, w.sp, "r_1", 10*time.Minute)
 		next := restarted(t, w, &fakeAdapter{})
 		wantHeldFor(t, next, 40*time.Minute)
-		return next, requestFile(t, next.sp, "r_1")
+		return next
 	}
 	t.Run("past its end", func(t *testing.T) {
-		w, _ := start(t)
-		clockForward(t, w, "r_1", 5*time.Hour)
+		w := start(t)
+		clockForward(t, w, 5*time.Hour)
 		if _, it, _ := w.next(); it == nil {
 			t.Error("still held")
 		}
 	})
 	t.Run("to before its end", func(t *testing.T) {
-		w, _ := start(t)
-		clockForward(t, w, "r_1", 20*time.Minute)
+		w := start(t)
+		clockForward(t, w, 20*time.Minute)
 		wantHeldFor(t, w, 30*time.Minute)
 	})
 	t.Run("not at all", func(t *testing.T) {
-		w, file := start(t)
-		passTime(w, file, 40*time.Minute)
+		w := start(t)
+		passTime(w, 40*time.Minute)
 		if _, it, _ := w.next(); it == nil {
 			t.Error("still held once its time was up")
 		}
@@ -245,7 +249,7 @@ func TestClockSetForwardEndsAHold(t *testing.T) {
 		}
 		w.process(name, it)
 		if outcomeOf(t, dir, "r_1") == "" {
-			clockForward(t, w, "r_1", w.opts.TTL-time.Minute)
+			clockForward(t, w, w.opts.TTL-time.Minute)
 		}
 	}
 	wantOutcomes(t, dir, "r_1", "ok")
@@ -266,7 +270,7 @@ func TestClockSetBackDoesNotStretchACappedHold(t *testing.T) {
 		t.Fatal("not due")
 	}
 	w.process(name, it)
-	clockForward(t, w, "r_1", -24*time.Hour)
+	clockForward(t, w, -24*time.Hour)
 	wantHeldFor(t, w, 20*time.Second)
 }
 

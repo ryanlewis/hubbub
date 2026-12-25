@@ -1,0 +1,388 @@
+package outbox
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/ryanlewis/hubbub/internal/adapter"
+	"github.com/ryanlewis/hubbub/internal/notify"
+)
+
+// limitedServers are upstreams that refuse everything for sending too much. Each
+// returns the real adapter for it and the number of connections so far.
+var limitedServers = map[string]func(t *testing.T) (adapter.Adapter, *atomic.Int32){
+	"ntfy": func(t *testing.T) (adapter.Adapter, *atomic.Int32) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(srv.Close)
+		return channel(t, "ntfy", fmt.Sprintf("server = %q\ntopic = \"t\"", srv.URL)), &hits
+	},
+	"email": func(t *testing.T) (adapter.Adapter, *atomic.Int32) {
+		var hits atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				hits.Add(1)
+				fmt.Fprint(c, "421 4.7.0 too many messages\r\n")
+				c.Close()
+			}
+		}()
+		return channel(t, "smtp", fmt.Sprintf("host = \"127.0.0.1\"\nport = %d\ntls = \"none\"\nfrom = \"a@example.test\"\nto = [\"b@example.test\"]",
+			ln.Addr().(*net.TCPAddr).Port)), &hits
+	},
+}
+
+func channel(t *testing.T, kind, cfg string) adapter.Adapter {
+	t.Helper()
+	a, err := adapter.New(kind, "ch", func(v any) error {
+		_, err := toml.Decode(cfg, v)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// workOff does what the worker would do now, until nothing is due.
+func workOff(w *worker) {
+	for {
+		name, it, _ := w.next()
+		if it == nil {
+			return
+		}
+		w.process(name, it)
+	}
+}
+
+func enqueueAll(t *testing.T, w *worker, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if err := w.enqueue(note(id), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The limit is the server's, not the message's. Trying the rest only presses on it.
+func TestRateLimitParksTheChannel(t *testing.T) {
+	for name, server := range limitedServers {
+		t.Run(name, func(t *testing.T) {
+			a, hits := server(t)
+			dir := t.TempDir()
+			w, _ := newTestWorker(t, dir, a, testOpts(dir)) // worker NOT running
+			enqueueAll(t, w, "r_1", "r_2", "r_3")
+			workOff(w)
+			if n := hits.Load(); n != 1 {
+				t.Errorf("%d connections with a backlog, want 1", n)
+			}
+			enqueueAll(t, w, "r_4")
+			if err := w.enqueue(note("r_test"), true); err != nil {
+				t.Fatal(err)
+			}
+			workOff(w)
+			if n := hits.Load(); n != 1 {
+				t.Errorf("%d connections after new alerts, want 1", n)
+			}
+			workOff(restarted(t, w, a))
+			if n := hits.Load(); n != 1 {
+				t.Errorf("%d connections after a restart, want 1", n)
+			}
+			if n, _ := w.sp.count(); n != 5 {
+				t.Errorf("%d messages queued, want all 5", n)
+			}
+		})
+	}
+}
+
+func TestPlainFailureParksNothing(t *testing.T) {
+	dir := t.TempDir()
+	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("gateway 503") }}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3")
+	workOff(w)
+	if len(fa.calls) != 3 {
+		t.Errorf("tried %v, want all three", fa.calls)
+	}
+}
+
+// pass lets d go by, on the clock as well.
+func pass(t *testing.T, w *worker, d time.Duration) {
+	t.Helper()
+	passTime(w, d)
+	clockForward(t, w, d)
+}
+
+// refusing is an upstream that answers 429 with a Retry-After to the messages in
+// ids, and takes the rest.
+func refusing(retryAfter time.Duration, ids ...string) *fakeAdapter {
+	return &fakeAdapter{fn: func(n notify.Notification) error {
+		if slices.Contains(ids, n.RequestID) {
+			return adapter.RateLimited(time.Now().Add(retryAfter), "429")
+		}
+		return nil
+	}}
+}
+
+func wantCalls(t *testing.T, fa *fakeAdapter, want ...string) {
+	t.Helper()
+	if !slices.Equal(fa.calls, want) {
+		t.Errorf("tried %v, want %v", fa.calls, want)
+	}
+}
+
+func TestBacklogDrainsInOrderAfterAPark(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3")
+	workOff(w)
+	pass(t, w, 9*time.Minute)
+	workOff(w)
+	wantCalls(t, fa, "r_1")
+	pass(t, w, time.Minute)
+	fa.fn = nil
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_3")
+}
+
+func TestSecondRateLimitIsAFullPark(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1", "r_2")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2")
+	workOff(w)
+	pass(t, w, 10*time.Minute)
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_1")
+	wantParkedFor(t, w, 10*time.Minute)
+}
+
+// Giving way is for as long as the server refuses. Once one gets through, the
+// oldest is next again.
+func TestQueueOrderReturnsOnceTheLimitLifts(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3")
+	workOff(w)
+	pass(t, w, 10*time.Minute)
+	workOff(w)
+	pass(t, w, 10*time.Minute)
+	fa.fn = nil
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_1", "r_3")
+}
+
+// A server can object to some messages only. Each of them parks the channel, but
+// they must not keep the turn from the rest.
+func TestRefusedMessagesDoNotKeepTheirTurn(t *testing.T) {
+	restart := func(t *testing.T, w *worker, fa *fakeAdapter) *worker { return restarted(t, w, fa) }
+	same := func(_ *testing.T, w *worker, _ *fakeAdapter) *worker { return w }
+	for name, next := range map[string]func(*testing.T, *worker, *fakeAdapter) *worker{"one run": same, "restarts": restart} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fa := refusing(10*time.Minute, "r_1", "r_2")
+			w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+			enqueueAll(t, w, "r_1", "r_2", "r_3")
+			for range 4 {
+				workOff(w)
+				pass(t, w, 10*time.Minute)
+				w = next(t, w, fa)
+			}
+			fa.calls = fa.calls[:min(4, len(fa.calls))]
+			wantCalls(t, fa, "r_1", "r_1", "r_2", "r_3")
+			wantOutcomes(t, dir, "r_3", "ok")
+		})
+	}
+}
+
+func TestMessagesExpireOnTimeInAPark(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(40*time.Minute, "r_2")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	old := time.Now().Add(-w.opts.TTL + 10*time.Minute)
+	enqueueAll(t, w, "r_2")
+	workOff(w)
+	if _, err := w.sp.put(&Item{Notification: note("r_1"), Channel: "ch", EnqueuedAt: old, NotBefore: old}); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, w, 9*time.Minute)
+	workOff(w)
+	wantOutcomes(t, dir, "r_1")
+	pass(t, w, 2*time.Minute)
+	workOff(w)
+	wantOutcomes(t, dir, "r_1", "dropped: expired")
+	wantCalls(t, fa, "r_2")
+}
+
+// wantParkedFor checks the park, give or take the time the test itself takes.
+func wantParkedFor(t *testing.T, w *worker, d time.Duration) {
+	t.Helper()
+	w.next()
+	if left := w.park.left(time.Now()); left > d || left < d-time.Minute/4 {
+		t.Errorf("parked for another %v, want %v", left, d)
+	}
+}
+
+func TestParkNeverOutlastsTheTTL(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(24*time.Hour, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1")
+	workOff(w)
+	wantParkedFor(t, w, w.opts.TTL)
+	wantParkedFor(t, restarted(t, w, fa), w.opts.TTL)
+}
+
+// The message that was refused is about to expire. The limit is not.
+func TestParkOutlastsTheRefusedMessage(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(40*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	old := time.Now().Add(-w.opts.TTL + 5*time.Minute)
+	if _, err := w.sp.put(&Item{Notification: note("r_1"), Channel: "ch", EnqueuedAt: old, NotBefore: old}); err != nil {
+		t.Fatal(err)
+	}
+	enqueueAll(t, w, "r_2")
+	workOff(w)
+	wantParkedFor(t, restarted(t, w, fa), 40*time.Minute)
+	pass(t, w, 10*time.Minute)
+	workOff(w)
+	wantOutcomes(t, dir, "r_1", "dropped: expired")
+	wantCalls(t, fa, "r_1")
+	wantParkedFor(t, w, 30*time.Minute)
+}
+
+func TestTheLaterOfTwoParksCountsAfterARestart(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir)) // worker NOT running
+	now := time.Now()
+	for i, d := range []time.Duration{10 * time.Minute, 30 * time.Minute, 20 * time.Minute} {
+		at := now.Add(time.Duration(i-10) * time.Minute)
+		if _, err := w.sp.put(&Item{Notification: note(fmt.Sprintf("r_%d", i)), Channel: "ch", Attempts: 1,
+			EnqueuedAt: at, NotBefore: now.Add(d), AttemptedAt: now, ParkedUntil: now.Add(d)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantParkedFor(t, w, 30*time.Minute)
+}
+
+func TestParkHoldsWhenItCannotBeStored(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2")
+	if err := os.Chmod(w.sp.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(w.sp.dir, 0o700) })
+	workOff(w)
+	wantCalls(t, fa, "r_1")
+	wantParkedFor(t, w, 10*time.Minute)
+}
+
+// Setting the clock moves a park no more than it does a single message's wait.
+func TestParkAndTheClock(t *testing.T) {
+	parkedWorker := func(t *testing.T) *worker {
+		dir := t.TempDir()
+		w, _ := newTestWorker(t, dir, refusing(20*time.Minute, "r_1"), testOpts(dir)) // worker NOT running
+		enqueueAll(t, w, "r_1", "r_2")
+		workOff(w)
+		return w
+	}
+	t.Run("set back", func(t *testing.T) {
+		w := parkedWorker(t)
+		clockForward(t, w, -5*time.Hour)
+		wantParkedFor(t, w, 20*time.Minute)
+		wantParkedFor(t, restarted(t, w, &fakeAdapter{}), 20*time.Minute)
+	})
+	t.Run("set forward", func(t *testing.T) {
+		w := parkedWorker(t)
+		clockForward(t, w, 30*time.Minute)
+		if _, it, _ := w.next(); it == nil {
+			t.Error("still parked")
+		}
+	})
+}
+
+// A 5xx after a rate limit is no limit. Left in the file, the old one would park
+// the channel again after a restart if the clock is set back.
+func TestLaterFailureClearsTheStoredPark(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1")
+	workOff(w)
+	fa.fn = func(notify.Notification) error { return adapter.Retryable("gateway 503") }
+	pass(t, w, 10*time.Minute)
+	workOff(w)
+	it, err := w.sp.load(requestFile(t, w.sp, "r_1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Attempts != 2 || !it.ParkedUntil.IsZero() {
+		t.Errorf("stored %+v, want two attempts and no park", it)
+	}
+}
+
+// Files from before the field existed hold their own message and nothing else.
+func TestRateLimitedMessageWithoutParkedUntil(t *testing.T) {
+	dir := t.TempDir()
+	fa := &fakeAdapter{}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	now := time.Now()
+	if _, err := w.sp.put(&Item{Notification: note("r_1"), Channel: "ch", Attempts: 1,
+		EnqueuedAt: now, NotBefore: now.Add(10 * time.Minute), AttemptedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	enqueueAll(t, w, "r_2")
+	workOff(w)
+	wantCalls(t, fa, "r_2")
+}
+
+func TestParkIsPerChannel(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	parked := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
+	if err := e.SetChannels([]ChannelRuntime{
+		{ID: "ch", Enabled: true, Adapter: parked},
+		{ID: "other", Enabled: true, Adapter: &fakeAdapter{}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, parked.started, "the send never started")
+	close(parked.release)
+	if err := e.Enqueue(note("r_2"), "other", false); err != nil {
+		t.Fatal(err)
+	}
+	if o := waitOutcome(t, dir, "r_2"); o != "ok" {
+		t.Errorf("r_2 settled as %q", o)
+	}
+}

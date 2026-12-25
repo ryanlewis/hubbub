@@ -27,6 +27,10 @@ type Item struct {
 	// AttemptedAt is what the clock said when NotBefore was set. Without it a
 	// not-before can't be told from one that a since corrected clock wrote.
 	AttemptedAt time.Time `json:"attemptedAt,omitzero"`
+	// ParkedUntil is set if the last attempt was refused for a rate limit: how
+	// long that parks the whole channel, as of AttemptedAt. NotBefore can be
+	// earlier, because it ends with the message's own TTL.
+	ParkedUntil time.Time `json:"parkedUntil,omitzero"`
 	EnqueuedAt  time.Time `json:"enqueuedAt"`
 	Test        bool      `json:"test,omitempty"`
 }
