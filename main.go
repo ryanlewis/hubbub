@@ -134,7 +134,11 @@ func run(configPath string) error {
 	if err := syncWorkers(store.Channels()); err != nil {
 		return fmt.Errorf("outbox: %w", err)
 	}
-	go store.Watch(ctx, 2*time.Second)
+	// Not on ctx: the listeners go on answering while the last sends finish, and
+	// have to do so by the config as it is now.
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	defer stopWatch()
+	go store.Watch(watchCtx, 2*time.Second)
 
 	srv := &httpapi.Server{
 		Store:   store,

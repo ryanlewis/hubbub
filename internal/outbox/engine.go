@@ -70,6 +70,7 @@ type Engine struct {
 	stopAll  context.CancelFunc
 	shutdown sync.Once
 	drained  chan struct{}
+	closing  bool // set as Shutdown begins; see dropSpooled. Guarded by mu.
 }
 
 func NewEngine(ctx context.Context, opts Options, reg *Registry, log *dlog.Logger, m *metrics.Metrics) *Engine {
@@ -119,6 +120,9 @@ func safeSpoolName(id string) bool {
 // Returns an error naming the channels whose spool could not be initialised.
 // They stay wanted — Enqueue retries the init rather than leaving the channel
 // dead until channels.toml next changes.
+//
+// Config reloads outlive the workers at shutdown. From then on this only records
+// the set, so that Enqueue can spool for a channel that has just been added.
 func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 	e.mu.Lock()
 
@@ -127,6 +131,10 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 		want[ch.ID] = ch
 	}
 	e.wanted = want
+	if e.closing {
+		e.mu.Unlock()
+		return nil
+	}
 
 	var retired []*worker
 	for id, w := range e.workers {
@@ -247,9 +255,7 @@ func (e *Engine) purgeSpool(id string) {
 		if it, err := sp.load(name); err == nil {
 			reqID, callerID = it.Notification.RequestID, it.Notification.CallerID
 		}
-		// claim, not remove: a retired worker that outran its stop grace, or a
-		// concurrent purge, may own this item's terminal line already.
-		claimed, err := sp.claim(name)
+		claimed, err := e.dropSpooled(sp, id, name, e.orphanLocked, reqID, callerID, status, "removed")
 		if err != nil {
 			slog.Error("orphan spool item removal failed", "channel", id, "file", name, "err", err)
 			continue
@@ -258,15 +264,60 @@ func (e *Engine) purgeSpool(id string) {
 			continue
 		}
 		purged++
-		e.settle(id, reqID, callerID, status, "removed")
 	}
 	if purged > 0 {
 		slog.Info("orphan spool purged", "channel", id, "messages", purged)
+	}
+	// Under the lock a worker is started under, or this could take the directory
+	// away from one that has just been given it.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.orphanLocked(id) {
+		return
 	}
 	// Only succeeds once empty, which is what we want: leftovers keep the dir.
 	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 		slog.Warn("orphan spool dir not removed", "channel", id, "err", err)
 	}
+}
+
+// unownedLocked reports whether the engine may take messages out of id's spool
+// itself. A worker owns its spool until it has gone, the send a retiring one is
+// finishing included. Caller holds e.mu.
+func (e *Engine) unownedLocked(id string) bool {
+	return !e.closing && e.workers[id] == nil && e.retiring[id] == nil
+}
+
+// orphanLocked reports whether id's spool may be purged: unowned, and its
+// channel removed from a config that still has others. Caller holds e.mu.
+func (e *Engine) orphanLocked(id string) bool {
+	_, wanted := e.wanted[id]
+	return !wanted && len(e.wanted) > 0 && e.unownedLocked(id)
+}
+
+// dropSpooled takes one message out of a spool and settles it, if allowed still
+// holds for the channel. Everything the engine clears without a worker goes
+// through here.
+//
+// It asks, claims and settles under one hold of e.mu, per message, because the
+// answer can change between any two of them: a reload puts the channel back, or
+// a shutdown begins. Shutdown sets closing under the same lock, so by the time
+// the delivery log is closed every message claimed has its line in it, and the
+// rest are on disk for the next start to deal with.
+func (e *Engine) dropSpooled(sp *spool, id, name string, allowed func(id string) bool, reqID, callerID, status, metricOutcome string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !allowed(id) {
+		return false, nil
+	}
+	// claim, not remove: a retired worker that outran its stop grace, or a
+	// concurrent purge, may own this item's terminal line already.
+	claimed, err := sp.claim(name)
+	if err != nil || !claimed {
+		return false, err
+	}
+	e.settle(id, reqID, callerID, status, metricOutcome)
+	return true, nil
 }
 
 // settle hands a terminal outcome to a waiting handler, or writes the delivery
@@ -306,9 +357,6 @@ func (e *Engine) reapLoop() {
 // configured channel owns, whether that was kept because nothing is configured
 // or because its purge failed part-way.
 //
-// A channel whose last send is still finishing is left for the next sweep:
-// expiring that item would report a message dropped as it is being delivered.
-//
 // An emptied directory is left for the next purge. Removing it here could pull
 // it out from under a worker starting on the same id, whose every enqueue would
 // then fail.
@@ -329,7 +377,6 @@ func (e *Engine) reapDisabled() {
 			ids = append(ids, ent.Name())
 		}
 	}
-	ids = slices.DeleteFunc(ids, func(id string) bool { return e.retiring[id] != nil })
 	e.mu.Unlock()
 	for _, id := range ids {
 		e.expireSpool(id)
@@ -337,8 +384,8 @@ func (e *Engine) reapDisabled() {
 }
 
 // expireSpool settles every item in a workerless spool that has outlived the
-// TTL. It claims each file before settling, so re-enabling the channel
-// mid-sweep can't produce two terminal lines for one message.
+// TTL, leaving any that a worker turns out to own after all: a channel re-enabled
+// mid-sweep, or one whose last send is still finishing.
 func (e *Engine) expireSpool(id string) {
 	sp := &spool{dir: filepath.Join(e.opts.SpoolDir, id)}
 	names, err := sp.list()
@@ -364,21 +411,17 @@ func (e *Engine) expireSpool(id string) {
 			// settled.
 			slog.Error("spool item corrupt in parked spool; dropping",
 				"channel", id, "file", name, "err", err)
-			if claimed, err := sp.claim(name); err != nil || !claimed {
-				continue
+			if claimed, err := e.dropSpooled(sp, id, name, e.unownedLocked, requestIDFromName(name), "", "dropped: corrupt", "corrupt"); err == nil && claimed {
+				corrupt++
 			}
-			corrupt++
-			e.settle(id, requestIDFromName(name), "", "dropped: corrupt", "corrupt")
 			continue
 		}
 		if time.Since(it.EnqueuedAt) <= e.opts.TTL {
 			continue
 		}
-		if claimed, err := sp.claim(name); err != nil || !claimed {
-			continue
+		if claimed, err := e.dropSpooled(sp, id, name, e.unownedLocked, it.Notification.RequestID, it.Notification.CallerID, "dropped: expired", "expired"); err == nil && claimed {
+			expired++
 		}
-		expired++
-		e.settle(id, it.Notification.RequestID, it.Notification.CallerID, "dropped: expired", "expired")
 	}
 	if expired > 0 || corrupt > 0 {
 		slog.Info("parked spool swept", "channel", id, "expired", expired, "corrupt", corrupt)
@@ -415,17 +458,16 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 	if err := w.enqueue(n, test); err != nil {
 		return err
 	}
-	// SetChannels purges a removed channel's spool outside e.mu, so a purge
-	// that scanned the directory before this write landed would leave the item
-	// with no worker to deliver it and no terminal line to settle it. Re-check
-	// and clean up here; purgeSpool claims each file, so racing the purge
-	// itself can't double-settle. With nothing configured there was no purge to
-	// race, and the item waits with the rest of the backlog.
+	// A purge of a channel removed meanwhile may have scanned the directory
+	// before this write landed, which would leave the item with no worker to
+	// deliver it and no terminal line to settle it. Re-check and clean up here.
+	// Where that purge is still to come, waiting on the channel's last send, it
+	// will find the item itself. With nothing configured there is no purge, and
+	// the item waits with the rest of the backlog.
 	e.mu.Lock()
-	_, stillWanted := e.wanted[channel]
-	noneWanted := len(e.wanted) == 0
+	orphan := e.orphanLocked(channel)
 	e.mu.Unlock()
-	if !stillWanted && !noneWanted {
+	if orphan {
 		e.purgeSpool(channel)
 	}
 	return nil
@@ -446,6 +488,7 @@ func (e *Engine) Shutdown(timeout time.Duration) {
 	e.shutdown.Do(func() {
 		e.stopAll()
 		e.mu.Lock()
+		e.closing = true
 		ws := slices.Concat(slices.Collect(maps.Values(e.workers)), slices.Collect(maps.Values(e.retiring)))
 		e.mu.Unlock()
 		drain(ws, timeout)

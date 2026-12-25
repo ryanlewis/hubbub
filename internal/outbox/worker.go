@@ -187,7 +187,10 @@ func (w *worker) run() {
 	defer w.cancel()
 	defer w.cutOff()
 
-	for {
+	// Checked before the first look at the spool, not only after: next() settles
+	// what it finds corrupt, and a worker that Enqueue starts after Shutdown has
+	// nobody waiting for it to get that into the log.
+	for w.ctx.Err() == nil {
 		name, it, wait := w.next()
 		if it == nil {
 			select {
@@ -199,9 +202,6 @@ func (w *worker) run() {
 			continue
 		}
 		w.process(name, it)
-		if w.ctx.Err() != nil {
-			return
-		}
 		// Paced drain: if a backlog remains, trickle rather than storm.
 		if cnt, err := w.sp.count(); err == nil && cnt > 0 {
 			select {

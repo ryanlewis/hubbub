@@ -781,8 +781,9 @@ apply until a restart).
   given its full `attempt_timeout`, up to 30 seconds; when its channel is
   disabled or removed, up to 15 seconds. What the upstream answers is what gets
   recorded. Only a send that outlasts that is cut off, and it is sent again if
-  its channel is still there. A stopping hub accepts alerts until that send is
-  over, and delivers them after the restart.
+  its channel is still there. Until that send is over a stopping hub goes on
+  accepting alerts: they get the usual `202` with `queued`, and go out after the
+  restart.
 - **Nothing is dropped without a log line.** Expiry, eviction, corruption and
   channel removal each write a terminal record with the request id.
 - **A channel outage is late delivery, not loss.** Messages queue through the

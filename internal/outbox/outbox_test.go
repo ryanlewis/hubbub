@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1239,4 +1240,157 @@ func TestSweepLeavesASendThatIsFinishing(t *testing.T) {
 	close(fa.release)
 	waitFor(t, reload, "SetChannels never returned")
 	wantOutcomes(t, dir, "r_1", "ok")
+}
+
+// Shutdown can land while the engine is clearing out a spool on its own account,
+// at any point in it. The hub closes the delivery log next, so from then on
+// nothing may be taken off disk: there would be no record of where it went.
+func TestShutdownNeverLosesAMessageBeingCleared(t *testing.T) {
+	const n = 60
+	removed := []ChannelRuntime{{ID: "other", Enabled: false}}
+	for name, tc := range map[string]struct {
+		age  time.Duration
+		held bool // a last send keeps the removal waiting when the stop arrives
+		run  func(e *Engine)
+	}{
+		"removal waiting on a send": {time.Minute, true, func(e *Engine) { _ = e.SetChannels(removed) }},
+		"removal under way":         {time.Minute, false, func(e *Engine) { _ = e.SetChannels(removed) }},
+		"sweep under way":           {2 * time.Hour, false, func(e *Engine) { e.reapDisabled() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			log := testLogger(t, dir)
+			e := NewEngine(ctx, testOpts(filepath.Join(dir, "spool")), NewRegistry(), log, metrics.New())
+			fa := newHeldAdapter(nil)
+			if tc.held {
+				startHeldSend(t, e, fa, "r_held")
+			}
+			for i := range n {
+				spoolItem(t, dir, "ch", fmt.Sprintf("r_%02d", i), tc.age)
+			}
+
+			clearing := async(func() { tc.run(e) })
+			if tc.held {
+				time.Sleep(20 * time.Millisecond)
+				close(fa.release)
+			} else {
+				for deadline := time.Now().Add(5 * time.Second); len(readLog(t, dir)) == 0; {
+					if time.Now().After(deadline) {
+						t.Fatal("nothing was ever cleared")
+					}
+				}
+			}
+			e.Shutdown(5 * time.Second)
+			log.Close()
+			waitFor(t, clearing, "the clearing never finished")
+
+			logged := 0
+			for _, r := range readLog(t, dir) {
+				if r.RequestID != "r_held" {
+					logged++
+				}
+			}
+			if left := queued(t, dir, "ch"); left+logged != n {
+				t.Errorf("%d messages on disk and %d in the log, of %d: the rest left no trace", left, logged, n)
+			}
+		})
+	}
+}
+
+// A request can pick a channel's worker just before the channel is removed, and
+// write its message just after. Clearing that message up must not take the one
+// still being sent with it.
+func TestEnqueueRacingARemovalSparesTheSendInFlight(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(nil)
+	startHeldSend(t, e, fa, "r_sending")
+	w := e.workers["ch"]
+
+	w.mu.Lock() // holds the request between choosing the worker and writing
+	enqueued := async(func() { _ = e.Enqueue(note("r_race"), "ch", false) })
+	time.Sleep(20 * time.Millisecond)
+	removal := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: false}}) })
+	time.Sleep(20 * time.Millisecond)
+	w.mu.Unlock()
+	waitFor(t, enqueued, "Enqueue never returned")
+
+	close(fa.release)
+	waitFor(t, removal, "SetChannels never returned")
+	wantOutcomes(t, dir, "r_sending", "ok")
+	wantOutcomes(t, dir, "r_race", "dropped: channel removed")
+}
+
+// The same request can find its channel removed and then, before it has cleared
+// anything, put back. The spool belongs to someone again.
+func TestPurgeSparesAChannelThatIsBack(t *testing.T) {
+	down := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("down") }}
+	for name, back := range map[string]ChannelRuntime{
+		"enabled":  {ID: "ch", Enabled: true, Adapter: down},
+		"disabled": {ID: "ch", Enabled: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			spoolItem(t, dir, "ch", "r_1", time.Minute)
+			e, _ := newTestEngine(t, dir)
+			if err := e.SetChannels([]ChannelRuntime{back}); err != nil {
+				t.Fatal(err)
+			}
+			e.purgeSpool("ch")
+			wantOutcomes(t, dir, "r_1")
+			if n := queued(t, dir, "ch"); n != 1 {
+				t.Errorf("%d messages queued, want the one that was waiting", n)
+			}
+		})
+	}
+}
+
+// Config reloads go on while the hub drains, for the sake of revoked keys.
+func TestReloadDuringShutdownOnlyAffectsWhereAlertsQueue(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	held, added := newHeldAdapter(nil), &fakeAdapter{}
+	startHeldSend(t, e, held, "r_sending")
+	spoolItem(t, dir, "ch", "r_waiting", time.Minute)
+	stopped := async(func() { e.Shutdown(5 * time.Second) })
+	time.Sleep(20 * time.Millisecond)
+
+	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "new", Enabled: true, Adapter: added}}) })
+	waitFor(t, reload, "the reload waited for the drain")
+	if err := e.Enqueue(note("r_new"), "new", false); err != nil {
+		t.Errorf("an alert for a channel added while stopping was refused: %v", err)
+	}
+	close(held.release)
+	waitFor(t, stopped, "Shutdown never returned")
+	time.Sleep(50 * time.Millisecond)
+
+	wantOutcomes(t, dir, "r_sending", "ok")
+	wantOutcomes(t, dir, "r_waiting")
+	wantOutcomes(t, dir, "r_new")
+	if a, b := queued(t, dir, "ch"), queued(t, dir, "new"); a != 1 || b != 1 {
+		t.Errorf("%d and %d messages left for the next start, want 1 and 1", a, b)
+	}
+}
+
+// Such a worker is nobody's to wait for, so it must not touch the spool at all.
+func TestWorkerStartedAfterShutdownClaimsNothing(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	e.Shutdown(time.Second)
+	sp := spoolItem(t, dir, "ch", "r_old", 2*time.Hour)
+	if err := os.WriteFile(filepath.Join(sp.dir, "1-00000000000000000001-r_rotten.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := queued(t, dir, "ch"); n != 3 || len(readLog(t, dir)) != 0 {
+		t.Errorf("%d messages queued, log %+v; want 3 and nothing", n, readLog(t, dir))
+	}
 }
