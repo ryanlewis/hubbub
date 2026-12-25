@@ -825,9 +825,10 @@ apply until a restart).
   channel, test sends included, for as long as `Retry-After` asks: at least 30s,
   at most `queueTTL`. Email waits out `rate_limit_cooldown`. New alerts are
   `queued` meanwhile and still expire on time, other channels carry on, and a
-  restart does not end the wait. Changing the channel's own settings does, and a
-  clock that is set forward, or a suspend, can end it early. A message that is
-  refused again after the server has taken another one waits alone.
+  restart does not end the wait. Changing the channel's own settings does, unless
+  you change them while the hub is down, and a clock that is set forward, or a
+  suspend, can end it early. Alerts that were refused more than once lose their
+  place: they go out after the others.
 - **Adapters fit the message to the channel**, truncating with a marker rather
   than letting the channel reject an over-length body. ntfy takes slightly less
   than the API does: a message of exactly 4096 bytes, or a long one dense with

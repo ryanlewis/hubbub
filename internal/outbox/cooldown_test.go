@@ -181,45 +181,6 @@ func TestSecondRateLimitIsAFullPark(t *testing.T) {
 	wantParkedFor(t, w, 10*time.Minute)
 }
 
-// Giving way is for as long as the server refuses. Once one gets through, the
-// oldest is next again.
-func TestQueueOrderReturnsOnceTheLimitLifts(t *testing.T) {
-	dir := t.TempDir()
-	fa := refusing(10*time.Minute, "r_1")
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
-	enqueueAll(t, w, "r_1", "r_2", "r_3")
-	workOff(w)
-	pass(t, w, 10*time.Minute)
-	workOff(w)
-	pass(t, w, 10*time.Minute)
-	fa.fn = nil
-	workOff(w)
-	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_1", "r_3")
-}
-
-// A server can object to some messages only. Each of them parks the channel, but
-// they must not keep the turn from the rest.
-func TestRefusedMessagesDoNotKeepTheirTurn(t *testing.T) {
-	restart := func(t *testing.T, w *worker, fa *fakeAdapter) *worker { return restarted(t, w, fa) }
-	same := func(_ *testing.T, w *worker, _ *fakeAdapter) *worker { return w }
-	for name, next := range map[string]func(*testing.T, *worker, *fakeAdapter) *worker{"one run": same, "restarts": restart} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			fa := refusing(10*time.Minute, "r_1", "r_2")
-			w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
-			enqueueAll(t, w, "r_1", "r_2", "r_3")
-			for range 4 {
-				workOff(w)
-				pass(t, w, 10*time.Minute)
-				w = next(t, w, fa)
-			}
-			fa.calls = fa.calls[:min(4, len(fa.calls))]
-			wantCalls(t, fa, "r_1", "r_1", "r_2", "r_3")
-			wantOutcomes(t, dir, "r_3", "ok")
-		})
-	}
-}
-
 func TestMessagesExpireOnTimeInAPark(t *testing.T) {
 	dir := t.TempDir()
 	fa := refusing(40*time.Minute, "r_2")
@@ -390,8 +351,8 @@ func TestParkIsPerChannel(t *testing.T) {
 	}
 }
 
-// A server that takes other messages is not refusing the channel. One message it
-// never takes must not cost the backlog a park between every two sends.
+// One message the server never takes must not cost the backlog a park between every
+// two sends.
 func TestOneRefusedMessageDoesNotHoldUpTheBacklog(t *testing.T) {
 	dir := t.TempDir()
 	opts := testOpts(dir)
@@ -417,22 +378,6 @@ func TestOneRefusedMessageDoesNotHoldUpTheBacklog(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Errorf("settled as %v, want all but r_00 delivered", got)
 	}
-}
-
-// The exception is for the message that was refused before. If the limit is real
-// after all, the next one shows it.
-func TestRealLimitStillParksAfterOneMessageWasHeld(t *testing.T) {
-	dir := t.TempDir()
-	fa := refusing(10*time.Minute, "r_1", "r_3")
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
-	enqueueAll(t, w, "r_1", "r_2", "r_3", "r_4")
-	for range 3 {
-		workOff(w)
-		pass(t, w, 10*time.Minute)
-	}
-	fa.calls = fa.calls[:min(5, len(fa.calls))]
-	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_1", "r_3")
-	wantOutcomes(t, dir, "r_4")
 }
 
 func TestNewSettingsEndThePark(t *testing.T) {
@@ -469,15 +414,40 @@ func TestNewSettingsEndThePark(t *testing.T) {
 		old.Adapter, changed.Adapter = fa, fa
 		w.configure(old)
 		fa.fn = func(n notify.Notification) error {
-			if len(fa.calls) > 1 {
+			if len(fa.calls) > 2 {
 				return nil
 			}
-			w.configure(changed)
+			if len(fa.calls) == 2 {
+				w.configure(changed)
+			}
 			return adapter.RateLimited(time.Now().Add(10*time.Minute), "429")
 		}
 		enqueueAll(t, w, "r_1", "r_2")
 		workOff(w)
-		wantCalls(t, fa, "r_1", "r_1", "r_2")
+		pass(t, w, 10*time.Minute)
+		workOff(w)
+		wantCalls(t, fa, "r_1", "r_1", "r_1", "r_2")
+	})
+	t.Run("changed during a send that times out", func(t *testing.T) {
+		dir := t.TempDir()
+		var w *worker
+		fa := &fakeAdapter{fn: func(notify.Notification) error {
+			w.configure(changed)
+			return adapter.Retryable("timed out")
+		}}
+		w, _ = newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+		old.Adapter, changed.Adapter = fa, fa
+		w.configure(old)
+		enqueueAll(t, w, "r_1")
+		if name, it, _ := w.next(); it != nil {
+			w.process(name, it)
+		}
+		wantHeldFor(t, w, backoff(1))
+		w.mu.Lock()
+		w.inFlight = ""
+		w.mu.Unlock()
+		w.configure(old)
+		wantHeldFor(t, w, backoff(1))
 	})
 }
 
@@ -534,7 +504,12 @@ func fixDuring(t *testing.T, sendTakes time.Duration, fix func(e *Engine, old, f
 			time.Sleep(sendTakes)
 			return adapter.RateLimited(time.Now().Add(24*time.Hour), "429")
 		}}
-		good := &fakeAdapter{}
+		good := &fakeAdapter{fn: func(n notify.Notification) error {
+			if n.RequestID == "r_0" {
+				time.Sleep(10 * time.Second)
+			}
+			return nil
+		}}
 		old := ChannelRuntime{ID: "ch", Enabled: true, Adapter: full, Settings: [32]byte{1}}
 		send := func(id string) {
 			if err := e.Enqueue(note(id), "ch", false); err != nil {
@@ -570,27 +545,32 @@ func TestFixedChannelSendsAtOnce(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sendTakes time.Duration
 		fix       func(e *Engine, old, fixed ChannelRuntime)
+		more      []string
 	}{
-		"in place": {0, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }},
+		"in place": {0, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }, nil},
 		"disabled meanwhile": {0, func(e *Engine, _, fixed ChannelRuntime) {
 			set(t, e, off)
 			time.Sleep(time.Minute)
 			set(t, e, fixed)
-		}},
+		}, nil},
 		"disabled again afterwards": {0, func(e *Engine, _, fixed ChannelRuntime) {
 			set(t, e, fixed)
 			set(t, e, off)
 			set(t, e, fixed)
-		}},
-		"in place during the send": {9 * time.Second, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }},
+		}, nil},
+		"in place during the send": {9 * time.Second, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }, nil},
 		"disabled during the send": {9 * time.Second, func(e *Engine, _, fixed ChannelRuntime) {
+			// A slow test send keeps the new worker busy until the old one is done.
+			if err := e.Enqueue(note("r_0"), "ch", true); err != nil {
+				t.Error(err)
+			}
 			go set(t, e, off)
 			time.Sleep(time.Second)
 			set(t, e, fixed)
-		}},
+		}, []string{"r_0"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got, want := fixDuring(t, tc.sendTakes, tc.fix), []string{"r_1", "r_2", "r_3"}; !slices.Equal(got, want) {
+			if got, want := fixDuring(t, tc.sendTakes, tc.fix), append(tc.more, "r_1", "r_2", "r_3"); !slices.Equal(got, want) {
 				t.Errorf("the new server got %v, want %v", got, want)
 			}
 		})
@@ -602,7 +582,8 @@ func TestDisablingDoesNotEndAPark(t *testing.T) {
 	e, _ := newTestEngine(t, dir)
 	fa := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
 	ch := ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}}
-	set(t, e, ch)
+	set(t, e, ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{9}})
+	set(t, e, ch) // the park is about these
 	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
 		t.Fatal(err)
 	}
@@ -616,4 +597,148 @@ func TestDisablingDoesNotEndAPark(t *testing.T) {
 		defer w.mu.Unlock()
 		return w.park.left(time.Now()) > 9*time.Minute
 	})
+}
+
+// orderOf is the order in which messages were delivered.
+func orderOf(t *testing.T, dir string) (ids []string) {
+	t.Helper()
+	for _, r := range readLog(t, dir) {
+		if r.Outcome == "ok" {
+			ids = append(ids, r.RequestID)
+		}
+	}
+	return ids
+}
+
+// A server can object to some messages only. Each of them parks the channel, but
+// they must not keep the turn from the rest.
+func TestRefusedMessagesDoNotKeepTheirTurn(t *testing.T) {
+	restart := func(t *testing.T, w *worker, fa *fakeAdapter) *worker { return restarted(t, w, fa) }
+	same := func(_ *testing.T, w *worker, _ *fakeAdapter) *worker { return w }
+	for name, next := range map[string]func(*testing.T, *worker, *fakeAdapter) *worker{"one run": same, "restarts": restart} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fa := refusing(10*time.Minute, "r_1", "r_2")
+			w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+			enqueueAll(t, w, "r_1", "r_2", "r_3", "r_4")
+			for range 5 {
+				workOff(w)
+				pass(t, w, 10*time.Minute)
+				w = next(t, w, fa)
+			}
+			wantCalls(t, fa, "r_1", "r_1", "r_2", "r_2", "r_3", "r_4", "r_1")
+		})
+	}
+}
+
+// Once is what any limit does to the first message it meets. Twice, and among
+// those that were, the queue's order counts again.
+func TestOrderAfterALongLimit(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1", "r_2", "r_3")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3", "r_4")
+	for range 5 {
+		workOff(w)
+		pass(t, w, 10*time.Minute)
+	}
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_2", "r_3")
+	fa.fn = nil
+	workOff(w)
+	if got, want := orderOf(t, dir), []string{"r_3", "r_4", "r_1", "r_2"}; !slices.Equal(got, want) {
+		t.Errorf("delivered %v, want %v", got, want)
+	}
+}
+
+// A 5xx or a timeout costs no message its place, not even next to a rate limit.
+func TestAnOutageDrainsOldestFirst(t *testing.T) {
+	dir := t.TempDir()
+	down := func(notify.Notification) error { return adapter.Retryable("gateway 503") }
+	fa := &fakeAdapter{fn: down}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2")
+	for range 3 {
+		workOff(w)
+		pass(t, w, 5*time.Minute)
+	}
+	enqueueAll(t, w, "r_3")
+	fa.fn = refusing(10*time.Minute, "r_1").fn
+	workOff(w)
+	pass(t, w, 10*time.Minute)
+	fa.fn = nil
+	workOff(w)
+	if got, want := orderOf(t, dir), []string{"r_1", "r_2", "r_3"}; !slices.Equal(got, want) {
+		t.Errorf("delivered %v, want %v", got, want)
+	}
+}
+
+func TestTestSendJumpsTheQueueUnlessRefusedTwice(t *testing.T) {
+	for refusals, want := range [][]string{{"r_test", "r_1"}, {"r_test", "r_1"}, {"r_1", "r_test"}} {
+		dir := t.TempDir()
+		fa := refusing(10*time.Minute, "r_test")
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+		if err := w.enqueue(note("r_test"), true); err != nil {
+			t.Fatal(err)
+		}
+		for range refusals {
+			workOff(w)
+			pass(t, w, 10*time.Minute)
+		}
+		enqueueAll(t, w, "r_1")
+		fa.fn = nil
+		workOff(w)
+		if got := orderOf(t, dir); !slices.Equal(got, want) {
+			t.Errorf("after %d refusals: delivered %v, want %v", refusals, got, want)
+		}
+	}
+}
+
+// Waiting for its turn must not keep a message past its TTL.
+func TestRefusedMessageExpiresAheadOfItsTurn(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(25*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1")
+	for range 3 {
+		workOff(w)
+		pass(t, w, 25*time.Minute)
+	}
+	enqueueAll(t, w, "r_2")
+	if name, _, _ := w.next(); requestIDFromName(name) != "r_1" {
+		t.Errorf("%q is next, want the expired r_1", name)
+	}
+}
+
+// The files are changed one at a time and can fail to be. What was not changed
+// waits again after a restart. Nothing is lost or sent twice.
+func TestInterruptedChangeOfSettingsLosesNothing(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1", "r_2")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3")
+	for range 3 {
+		workOff(w)
+		pass(t, w, 10*time.Minute)
+	}
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_2")
+	// A directory where the new r_2 is to be written.
+	if err := os.MkdirAll(filepath.Join(w.sp.dir, requestFile(t, w.sp, "r_2")+tempSuffix, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w.configure(ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}})
+	if left := w.park.left(time.Now()); left > 0 {
+		t.Errorf("parked for another %v after the change", left)
+	}
+	fa = &fakeAdapter{}
+	w = restarted(t, w, fa)
+	workOff(w)
+	wantCalls(t, fa)
+	wantParkedFor(t, w, 10*time.Minute)
+	pass(t, w, 10*time.Minute)
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_3", "r_2") // r_2 also kept its two refusals
+	if got := orderOf(t, dir); !slices.Equal(got, fa.calls) {
+		t.Errorf("delivered %v, want each once", got)
+	}
 }

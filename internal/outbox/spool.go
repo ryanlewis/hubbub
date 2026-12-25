@@ -31,8 +31,11 @@ type Item struct {
 	// long that parks the whole channel, as of AttemptedAt. NotBefore can be
 	// earlier, because it ends with the message's own TTL.
 	ParkedUntil time.Time `json:"parkedUntil,omitzero"`
-	EnqueuedAt  time.Time `json:"enqueuedAt"`
-	Test        bool      `json:"test,omitempty"`
+	// Refusals is how many attempts met a rate limit. More than one costs the
+	// message its place in the queue; see next. Attempts counts every failure.
+	Refusals   int       `json:"refusals,omitempty"`
+	EnqueuedAt time.Time `json:"enqueuedAt"`
+	Test       bool      `json:"test,omitempty"`
 }
 
 // Filenames sort lexicographically into delivery order:
