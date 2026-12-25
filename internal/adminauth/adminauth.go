@@ -163,7 +163,11 @@ func (g *Guard) Protect(h http.Handler) http.Handler {
 			}
 			http.Error(w, fmt.Sprintf("%s is not permitted to administer this hub", id.Email), http.StatusForbidden)
 		default:
-			h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, id)))
+			verified := r.WithContext(context.WithValue(r.Context(), contextKey{}, id))
+			h.ServeHTTP(w, verified)
+			// net/http removes the temporary files of a large form when the
+			// request is done, and looks for them on the one it started with.
+			r.MultipartForm = verified.MultipartForm
 		}
 	})
 }

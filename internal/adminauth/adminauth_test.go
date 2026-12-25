@@ -1,9 +1,12 @@
 package adminauth
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -218,5 +221,51 @@ func TestProtectHandsOnTheIdentityItVerified(t *testing.T) {
 		if want := (Identity{Email: "Ops@GitHub", UserID: "42"}); !ok || id != want {
 			t.Errorf("%s: the handler was given %+v, %v; want %+v", name, id, ok, want)
 		}
+	}
+}
+
+// net/http removes the files a large form was parsed into through the request
+// it started with, and a guarded handler gets another.
+func TestProtectLeavesNoFormFilesBehind(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	files := func() int {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	during := 0
+	srv := httptest.NewServer(guard(t, "ops@example.com").Protect(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1); err != nil {
+			t.Error(err)
+		}
+		during = files()
+	})))
+	defer srv.Close()
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("f", "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write(make([]byte, 1<<10))
+	form.Close()
+	r, err := http.NewRequest(http.MethodPost, srv.URL, &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r.Header.Set(headerEmail, "ops@example.com")
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	srv.Close() // waits for the request to be finished with
+	if after := files(); during != 1 || after != 0 {
+		t.Errorf("%d files during the request and %d after, want 1 and 0", during, after)
 	}
 }
