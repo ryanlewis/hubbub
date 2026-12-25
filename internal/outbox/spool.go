@@ -24,8 +24,11 @@ type Item struct {
 	Channel      string              `json:"channel"`
 	Attempts     int                 `json:"attempts"`
 	NotBefore    time.Time           `json:"notBefore"`
-	EnqueuedAt   time.Time           `json:"enqueuedAt"`
-	Test         bool                `json:"test,omitempty"`
+	// AttemptedAt is what the clock said when NotBefore was set. Without it a
+	// not-before can't be told from one that a since corrected clock wrote.
+	AttemptedAt time.Time `json:"attemptedAt,omitzero"`
+	EnqueuedAt  time.Time `json:"enqueuedAt"`
+	Test        bool      `json:"test,omitempty"`
 }
 
 // Filenames sort lexicographically into delivery order:
