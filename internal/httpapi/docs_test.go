@@ -157,9 +157,9 @@ func TestDocsSendPanelIsGuarded(t *testing.T) {
 	}
 }
 
-// TestDocsCarriesANonceScopedCSP: this is the one page in hubbub where a key is
-// typed, so it is the one worth a policy. A nonce that repeated across requests
-// would be no better than 'unsafe-inline'.
+// TestDocsCarriesANonceScopedCSP: a key is typed into this page, so it is worth a
+// policy. A nonce that repeated across requests would be no better than
+// 'unsafe-inline'.
 func TestDocsCarriesANonceScopedCSP(t *testing.T) {
 	s := landingServer(t)
 

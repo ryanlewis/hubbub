@@ -20,10 +20,10 @@ import (
 // cannot document an endpoint the spec doesn't have, or omit one it does.
 //
 // It is deliberately not Swagger UI or Redoc. Those are 0.8–1.6 MB of vendored,
-// unreviewable minified JavaScript for a five-endpoint API, against a design
-// whose one sanctioned browser asset is ~14 kB of HTMX. Rendering server-side
-// with html/template — already linked in for the landing page — costs nothing
-// extra in the binary and keeps the module graph at two entries.
+// unreviewable minified JavaScript for an API of a few endpoints, and a page that
+// takes a bearer key is the last place to want a third-party bundle. Rendering
+// server-side with html/template — already linked in for the landing page — costs
+// nothing extra in the binary and keeps the module graph at two entries.
 
 // docsView is the whole page. Everything on it comes from the resolved spec
 // except Nonce, which is per-request.
@@ -107,9 +107,8 @@ func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
 		Nav:     navView{Current: "/docs", Admin: s.adminLink(r)},
 		Version: view.Version,
 	}
-	// A CSP nonce, on this page alone: it is the only surface in hubbub where a
-	// caller's key is typed in, so it is the one worth spending a header on.
-	// Fresh per request — a fixed nonce is the same as no nonce.
+	// A CSP nonce, as on /admin: these are the two pages where a credential is
+	// typed in. Fresh per request — a fixed nonce is the same as no nonce.
 	view.Nonce = rand.Text()
 	// img-src is what the favicon needs: under default-src 'none' the tab icon
 	// is an image fetch like any other, and the browser drops it silently —

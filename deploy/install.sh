@@ -5,9 +5,9 @@
 #   sh install.sh            # install or upgrade the binary and unit
 #
 # Idempotent. It never writes config: /etc/hubbub/*.toml are the operator's,
-# and the first start fails loudly until they exist. On upgrade the running
-# binary is kept as hubbub.prev and restored if the new one doesn't answer
-# /health within 10s.
+# and until all three exist it does not start hubbub, but names the first one
+# missing. On upgrade the running binary is kept as hubbub.prev and restored if
+# the new one doesn't answer /health within 10s.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

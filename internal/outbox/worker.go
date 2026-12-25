@@ -35,8 +35,9 @@ const cutOffGrace = 3 * time.Second
 const evictPerAlert = 2
 
 // worker is the single serial delivery goroutine for one channel instance.
-// Serial by design: exec scripts never race themselves, per-channel ordering
-// is free, and cooldown/pacing state lives in exactly one goroutine.
+// Serial by design: exec scripts never race themselves, alerts go out in order
+// but for those that wait to be tried again, and cooldown/pacing state lives in
+// exactly one goroutine.
 type worker struct {
 	channelID string
 	adapter   atomic.Pointer[adapterHolder] // swapped on config reload
