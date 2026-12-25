@@ -182,7 +182,7 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_create", id, s.Store.ReloadChannelsNow, saved)
-	s.okChannels(w, r, fmt.Sprintf("Created %q, disabled. Fill in its settings, then enable it.", id), saved)
+	s.ok(w, r, fmt.Sprintf("Created %q, disabled. Fill in its settings, then enable it.", id))
 }
 
 func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +221,7 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 	if !on {
 		note += " Its spool is kept, so queued messages will go out if you re-enable it."
 	}
-	s.okChannels(w, r, note, saved)
+	s.ok(w, r, note)
 }
 
 func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +286,7 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_settings", id, s.Store.ReloadChannelsNow, saved)
-	s.okChannels(w, r, fmt.Sprintf("Saved settings for %q.", id), saved)
+	s.ok(w, r, fmt.Sprintf("Saved settings for %q.", id))
 }
 
 func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
@@ -326,19 +326,26 @@ func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_delete", id, s.Store.ReloadChannelsNow, saved)
-	s.okChannels(w, r, fmt.Sprintf("Deleted %q.", id), saved)
+	s.ok(w, r, fmt.Sprintf("Deleted %q.", id))
 }
 
 // onlyChannel reports whether id is all that channels.toml declares, disabled
 // channels included.
 func (s *Server) onlyChannel(id string) bool {
+	types := s.declared()
+	_, ok := types[id]
+	return ok && len(types) == 1
+}
+
+// declared is the type of each channel in channels.toml as it is on disk, which the
+// store can be behind. Nothing, for a file that cannot be read or does not parse.
+func (s *Server) declared() map[string]string {
 	src, _, err := s.Admin.Channels.Read()
 	if err != nil {
-		return false
+		return nil
 	}
-	types, err := config.DeclaredTypes(src, s.Admin.Channels.Path)
-	_, declared := types[id]
-	return err == nil && declared && len(types) == 1
+	types, _ := config.DeclaredTypes(src, s.Admin.Channels.Path)
+	return types
 }
 
 // callersGranting lists callers still permitted to send to a channel.
@@ -357,6 +364,15 @@ func (s *Server) callersGranting(id string) []string {
 func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ch, exists := s.Store.Channels().Get(id)
+	if !exists || !ch.Enabled {
+		// The page can be ahead of the store, and offer a test the store would refuse.
+		if set, _ := s.channelsOnDisk(); set != nil {
+			if now, ok := set.Get(id); ok && now.Enabled {
+				s.fail(w, r, fmt.Errorf("the change to channel %q is still being loaded, so nothing was sent; try again in a moment", id))
+				return
+			}
+		}
+	}
 	if !exists {
 		s.fail(w, r, fmt.Errorf("unknown channel %q", id))
 		return
@@ -439,10 +455,11 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 	granted := r.Form["channel"]
 
 	// A grant naming a channel that does not exist is dead config that looks
-	// live; the delivery result would be a silent "disabled".
-	known := s.Store.Channels().IDs()
+	// live; the delivery result would be a silent "disabled". One that is saved and
+	// not yet loaded does exist.
+	known, declared := s.Store.Channels().IDs(), s.declared()
 	for _, g := range granted {
-		if !slices.Contains(known, g) {
+		if _, ok := declared[g]; !ok && !slices.Contains(known, g) {
 			s.fail(w, r, fmt.Errorf("no channel called %q", g))
 			return
 		}

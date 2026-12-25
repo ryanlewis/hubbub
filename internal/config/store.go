@@ -104,6 +104,10 @@ func (s *Store) RefusesChannels(src []byte) bool {
 	return isBlank(src) && !s.channelsFile.isSaved(src) && len(s.Channels().IDs()) > 0
 }
 
+// IsLoadingChannels reports whether src is a channels file the dashboard has saved and
+// the store has not finished loading. Safe from any goroutine.
+func (s *Store) IsLoadingChannels(src []byte) bool { return s.channelsFile.isSaved(src) }
+
 func (s *Store) loadKeys(src []byte) error {
 	ring, err := ParseKeys(src, s.keysFile.path)
 	if err != nil {

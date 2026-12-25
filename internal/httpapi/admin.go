@@ -234,8 +234,7 @@ type adminView struct {
 	Editing     string
 
 	// live is what the channels are taken from where the text of their file does not
-	// say it: their type, their state and which there are to grant. The store's set,
-	// unless a handler has a newer one.
+	// say it: their type, their state and which there are to grant.
 	live *config.ChannelSet
 }
 
@@ -340,9 +339,14 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Version: Version,
 		Actor:   actor(r),
 	}
-	if v.live == nil {
-		v.live = s.Store.Channels()
+	// A save made here is shown before the store has loaded it, or the page would
+	// contradict its own notice. A hand edit is not: one caught half-way leaves channels
+	// out, and a grant whose box is missing is dropped by the next save.
+	set, ours := s.channelsOnDisk()
+	if !ours {
+		set = s.Store.Channels() // read second, as a load may have just finished
 	}
+	v.live = set
 	// Each on its own: a key has to be revocable while channels.toml is in
 	// trouble, and a channel paused while keys.toml is.
 	chErr, keyErr := s.fillChannels(v), s.fillCallers(v)
@@ -365,6 +369,19 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 	w.Header().Set("Cache-Control", "no-store, private")
 
 	renderPageTemplateStatus(w, tmpl, "admin.html", v, "text/html; charset=utf-8", status)
+}
+
+// channelsOnDisk is what channels.toml holds, or nil if it cannot be read or does not
+// load. ours says that the dashboard wrote it and the store is yet to load it.
+func (s *Server) channelsOnDisk() (set *config.ChannelSet, ours bool) {
+	src, _, err := s.Admin.Channels.Read()
+	if err != nil {
+		return nil, false
+	}
+	if set, err = config.ParseChannels(src, s.Admin.Channels.Path); err != nil {
+		return nil, false
+	}
+	return set, s.Store.IsLoadingChannels(src)
 }
 
 // fillChannels and fillCallers read the config files fresh, in that order. The
@@ -1116,17 +1133,6 @@ func errText(err error) string {
 
 func (s *Server) ok(w http.ResponseWriter, r *http.Request, notice string) {
 	s.renderAdmin(w, r, &adminView{Notice: notice}, http.StatusOK)
-}
-
-// okChannels is ok after a save of the channels file. The store may still be loading
-// it, and the page would show the channels as they were a moment ago under a notice
-// that says otherwise.
-func (s *Server) okChannels(w http.ResponseWriter, r *http.Request, notice string, saved []byte) {
-	v := &adminView{Notice: notice}
-	if set, err := config.ParseChannels(saved, s.Admin.Channels.Path); err == nil {
-		v.live = set
-	}
-	s.renderAdmin(w, r, v, http.StatusOK)
 }
 
 // tomlHeader is the header line of a table. An id with a dot in it has to be
