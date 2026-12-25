@@ -12,10 +12,12 @@ import (
 type Token struct {
 	Start, End int // byte offsets into the source, quotes included
 	// Path is the names that lead to the value, table id first, unquoted. A
-	// comment has the path of the value it sits inside or follows on the same
-	// line, and none when it stands on its own.
+	// comment has the path of the value it sits inside, or of what it follows on
+	// the same line, and none when it stands on its own.
 	Path    []string
 	Comment bool
+	Inside  bool     // a comment within a value, not after it
+	Table   []string // for a comment on its own, the table it is in
 }
 
 // Tokens lists every value and comment in a file, in order.
@@ -30,7 +32,6 @@ func Tokens(src []byte) ([]Token, error) {
 	if bytes.HasPrefix(src, bom) {
 		w.i = len(bom)
 	}
-	var table []string
 	for {
 		w.space(nil, true)
 		if w.i >= len(src) {
@@ -44,22 +45,24 @@ func Tokens(src []byte) ([]Token, error) {
 			if err != nil {
 				return nil, err
 			}
-			table = path
+			w.table = path
 			for w.peek() == ']' {
 				w.i++
 			}
+			w.space(path, false)
 			continue
 		}
-		if err := w.assignment(table); err != nil {
+		if err := w.assignment(w.table); err != nil {
 			return nil, err
 		}
 	}
 }
 
 type walker struct {
-	src []byte
-	i   int
-	out []Token
+	src   []byte
+	i     int
+	out   []Token
+	table []string
 }
 
 func (w *walker) peek() byte {
@@ -86,7 +89,11 @@ func (w *walker) space(path []string, newlines bool) {
 				end = w.i + nl
 			}
 			text := bytes.TrimRight(w.src[w.i:end], "\r")
-			w.out = append(w.out, Token{Start: w.i, End: w.i + len(text), Path: path, Comment: true})
+			t := Token{Start: w.i, End: w.i + len(text), Path: path, Comment: true, Inside: newlines && path != nil}
+			if path == nil {
+				t.Table = w.table
+			}
+			w.out = append(w.out, t)
 			w.i = end
 		default:
 			return

@@ -30,8 +30,8 @@ type DiffLine struct {
 // hand-rolled Myers implementation would be more code to get wrong for no
 // perceptible gain.
 func Diff(before, after []byte) []DiffLine {
-	a := splitLines(before)
-	b := splitLines(after)
+	a := Lines(before)
+	b := Lines(after)
 
 	// lcs[i][j] = length of the longest common subsequence of a[i:] and b[j:].
 	lcs := make([][]int, len(a)+1)
@@ -99,7 +99,9 @@ func Counts(d []DiffLine) (added, deleted int) {
 	return added, deleted
 }
 
-func splitLines(b []byte) []string {
+// Lines splits a file the way Diff does, for a caller that shows a diff's lines
+// as something other than what they are.
+func Lines(b []byte) []string {
 	s := strings.ReplaceAll(string(b), "\r\n", "\n")
 	s = strings.TrimSuffix(s, "\n")
 	if s == "" {

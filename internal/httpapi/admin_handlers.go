@@ -67,7 +67,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 		s.ok(w, r, "Nothing to change.")
 		return true
 	}
-	cv.Diff = maskDiff(d, s.maskFor(f))
+	cv.Diff = maskDiff(d, src, out, s.settingsOf(f))
 	cv.Added, cv.Deleted = confedit.Counts(d)
 	// Taken from the file rather than passed in, so a new confirmation cannot
 	// label its diff with the wrong file by forgetting a field.
