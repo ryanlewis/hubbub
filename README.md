@@ -827,8 +827,9 @@ Notes on how it treats your files, since they hold every credential you have:
   refuses to edit them: a channel or caller without a `[table]` header of its own
   (such a channel is not listed either), one with a table inside it that stands
   below it, like `[dev.defaults]` below `[dev]`, and, for the one-click edits, a
-  setting whose name is in quotes or capitals. With the inner table above, only
-  deleting is refused.
+  setting whose name is in quotes or capitals. With the inner table above,
+  deleting is refused, and the settings of a channel are not offered for editing.
+  Nor are they while `channels.toml` is not valid TOML.
 - **Credentials render masked** in the settings editor; leave the mask alone to
   keep the value on disk. That holds if you add a comment beside it, move the
   line or comment it out. A save is refused, with the setting or line named, if

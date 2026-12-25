@@ -443,6 +443,14 @@ func editorPage(src []byte, id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Settings that stand elsewhere, as in [id.auth] above it, can be what says
+	// that a value here is a password. There is no telling in a file that does not
+	// parse, and no edit to it would be taken.
+	var file, own map[string]any
+	_, bad := toml.Decode(string(src), &file)
+	if _, err := toml.Decode(string(body), &own); bad != nil || err != nil || fmt.Sprint(file[id]) != fmt.Sprint(own) {
+		return nil, fmt.Errorf("the settings of %q are not all under its header; edit the file by hand", id)
+	}
 	below, err := tomledit.Trailing(src, id)
 	if err != nil {
 		return nil, err

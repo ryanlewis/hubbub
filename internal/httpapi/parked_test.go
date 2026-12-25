@@ -5,6 +5,7 @@ import (
 	"html"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -78,6 +79,45 @@ func TestACommentAboveTheHeaderDoesNotRepeatAPassword(t *testing.T) {
 	for _, id := range []string{"other", "push"} {
 		if d := diffText(t, deleteChannel(t, s, id)); strings.Contains(d, token) || !strings.Contains(d, "# username = ") {
 			t.Errorf("deleting %s shows:\n%s", id, d)
+		}
+	}
+}
+
+// The settings of a channel with a table inside it are not all in one place, so
+// they are not offered, wherever that table stands. Enabling is one line and goes
+// on as before.
+func TestAChannelWithATableInsideItIsNotOffered(t *testing.T) {
+	const token = "one-t0ken-value"
+	const push = "[push]\ntype = \"smtp\"\nenabled = false\nusername = \"" + token + "\"\n"
+	for name, tc := range map[string]struct {
+		file    string
+		toggles bool
+	}{
+		"above":            {"[push.auth]\npassword = \"" + token + "\"\n\n" + push, true},
+		"above, a list":    {"[[\"push\".auth]]\npassword = \"" + token + "\"\n\n" + push, true},
+		"above, a note":    {"# password = \"" + token + "\"\n[push.auth]\n\n" + push, true},
+		"with one between": {"[push.auth]\npassword = \"" + token + "\"\n[a]\ntype = \"ntfy\"\n" + push, true},
+		"above, dotted":    {"push.auth.password = \"" + token + "\"\n" + push, true},
+		"above, one line":  {"push.password = \"" + token + "\"\n" + push, true},
+		"below":            {push + "[push.auth]\npassword = \"" + token + "\"\n", false},
+	} {
+		s, _, chansPath := adminServer(t)
+		s.Admin.Channels.Validate = anyFile // the hub does not know the inner setting
+		writeFile(t, chansPath, tc.file)
+		page := adminGet(t, s, "/admin?edit=push", adminEmail).Body.String()
+		if _, ok := openEditor(t, s, "push"); ok || strings.Contains(page, token) || !strings.Contains(page, `id="ch-push"`) {
+			t.Errorf("%s: the page offers the settings, shows the token or lacks the channel", name)
+		}
+		for _, confirm := range []bool{false, true} {
+			rec := saveSettings(t, s, "push", "type = \"smtp\"\nenabled = false\nhelo = \"h\"\n", confirm)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(banner(rec), "by hand") || read(t, chansPath) != tc.file {
+				t.Errorf("%s: a save sent anyway: %d %q", name, rec.Code, banner(rec))
+			}
+		}
+		_, c := etags(t, s)
+		rec := adminPost(t, s, "/admin/channels/push/toggle", adminEmail, url.Values{"etag": {c}, "enable": {"1"}})
+		if (rec.Code == http.StatusOK) != tc.toggles {
+			t.Errorf("%s: enabling: %d %q", name, rec.Code, banner(rec))
 		}
 	}
 }
