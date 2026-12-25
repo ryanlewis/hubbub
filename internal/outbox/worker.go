@@ -314,6 +314,11 @@ func (w *worker) run() {
 			var it *Item
 			if name, it, wait = w.next(); it != nil {
 				w.process(name, it)
+				if it.expired {
+					// Nothing was sent, so there is nothing to space out. A pace for each
+					// would hold up the alerts behind them, until those expire too.
+					continue
+				}
 				// Paced drain: if a backlog remains, trickle rather than storm.
 				if cnt, err := w.sp.count(); err == nil && cnt > 0 {
 					paced = time.Now().Add(w.opts.DrainPace)
