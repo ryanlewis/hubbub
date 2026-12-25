@@ -160,3 +160,97 @@ func FuzzEditorAgreesWithParser(f *testing.F) {
 		}
 	})
 }
+
+// listPieces are what FuzzListEditsKeepComments fills a list with.
+var listPieces = []string{
+	",", " ", "\t", "\n", "\r\n", "# n\n", "# \"a\", ]\r\n", `"a"`, `'b'`, `"\u0063"`, "'''\nd # ]'''", `"#,]"`, "[1, # in\n 2]",
+}
+
+// However a list is laid out, giving it other elements gives it those and no
+// others, and loses no comment but the one on the line of an element that went.
+func FuzzListEditsKeepComments(f *testing.F) {
+	f.Add(uint8(0b01), uint8(1), []byte{3, 7, 0, 1, 5, 6, 8, 5})
+	f.Add(uint8(0b10), uint8(2), []byte{3, 7, 3, 0, 8, 5, 0, 9, 1, 0, 3})
+	f.Add(uint8(0b00), uint8(0), []byte{7, 0, 8, 0, 6, 10, 5, 0, 5})
+	f.Fuzz(func(t *testing.T, keep, add uint8, picks []byte) {
+		src := []byte("[x]\n\t k = [")
+		for _, p := range picks {
+			src = append(src, listPieces[int(p)%len(listPieces)]...)
+		}
+		src = append(src, "] # after\nz = 1 # z\n"...)
+		var file map[string]map[string]any
+		if _, err := toml.Decode(string(src), &file); err != nil {
+			return
+		}
+		old, ok := file["x"]["k"].([]any)
+		if !ok {
+			return
+		}
+		// Elements are told apart by their place, so none may repeat.
+		tokens, err := Tokens(src)
+		if err != nil {
+			t.Fatalf("%v\n%q", err, src)
+		}
+		var elements []Token
+		for _, tok := range tokens {
+			if !tok.Comment && slices.Equal(tok.Path, []string{"x", "k"}) {
+				if slices.ContainsFunc(elements, func(e Token) bool { return sameValue(text(src, e), text(src, tok)) }) {
+					return
+				}
+				elements = append(elements, tok)
+			}
+		}
+		if len(elements) != len(old) {
+			return // a list in the list, whose elements Tokens gives one by one
+		}
+
+		var want []string
+		var kept, gone []Token
+		for i, e := range elements {
+			if keep>>(i%8)&1 == 1 {
+				kept, want = append(kept, e), append(want, text(src, e))
+			} else {
+				gone = append(gone, e)
+			}
+		}
+		for i := range add % 4 {
+			want = append(want, fmt.Sprintf(`"new%d"`, i))
+		}
+		value := "[" + strings.Join(want, ",") + "]"
+		out, err := SetKeyInBlock(src, "x", "k", value)
+		if err != nil {
+			t.Fatalf("%v\n%q", err, src)
+		}
+		if err := VerifySetting(src, out, "x", "k", value); err != nil {
+			t.Fatalf("%v\n%q\n%q", err, src, out)
+		}
+
+		// on reports that a comment follows an element on the same line.
+		on := func(c Token) func(Token) bool {
+			return func(e Token) bool {
+				return e.End <= c.Start && !bytes.Contains(src[e.End:c.Start], []byte("\n"))
+			}
+		}
+		var stay []string
+		for _, tok := range tokens {
+			if tok.Comment && (!tok.Inside || !slices.ContainsFunc(gone, on(tok)) || slices.ContainsFunc(kept, on(tok))) {
+				stay = append(stay, text(src, tok))
+			}
+		}
+		after, err := Tokens(out)
+		if err != nil {
+			t.Fatalf("%v\n%q", err, out)
+		}
+		var left []string
+		for _, tok := range after {
+			if tok.Comment {
+				left = append(left, text(out, tok))
+			}
+		}
+		if !slices.Equal(left, stay) {
+			t.Fatalf("comments %q, want %q\n%q\n%q", left, stay, src, out)
+		}
+	})
+}
+
+func text(src []byte, t Token) string { return string(src[t.Start:t.End]) }

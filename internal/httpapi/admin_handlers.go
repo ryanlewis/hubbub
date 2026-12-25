@@ -446,7 +446,23 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		value := tomlStringArray(granted)
+		ring, err := config.ParseKeys(src, s.Admin.Keys.Path)
+		if err != nil {
+			return nil, err
+		}
+		c, ok := findCaller(ring, id)
+		if !ok {
+			return nil, fmt.Errorf("no caller called %q", id)
+		}
+		// In the file's own order, and only then what is new. Sorting them would
+		// move entries away from the comments beside them.
+		channels := slices.DeleteFunc(slices.Clone(c.Channels), func(ch string) bool { return !slices.Contains(granted, ch) })
+		for _, g := range granted {
+			if !slices.Contains(channels, g) {
+				channels = append(channels, g)
+			}
+		}
+		value := tomlStringArray(channels)
 		out, err := tomledit.SetKeyInBlock(src, id, "channels", value)
 		if err != nil {
 			return nil, err

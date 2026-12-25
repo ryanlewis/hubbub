@@ -315,6 +315,8 @@ func IDs(src []byte) []string {
 //   - A leading comment run that starts at line 1 of the file is file-level
 //     preamble, never the block's. example/keys.toml is one blank line away
 //     from RemoveBlock("dev") eating its own how-to.
+//   - A comment run that touches the next header is that table's, though nothing
+//     separates it from this one's last value either.
 //
 // Comments *between* values stay inside the block: only the trailing run is
 // excluded. Anything excluded merely stays in the file, so the failure
@@ -388,14 +390,17 @@ func BodySpan(src []byte, id string) (start, end int, err error) {
 	return 0, 0, fmt.Errorf("%w: %q", ErrNotFound, id)
 }
 
-// trimTrailing walks back from the line before next, dropping trailing blank
-// lines and any comment run that a blank line separates from the body. It
-// loops because a file can end with several such runs — channels.toml ends
-// with two.
+// trimTrailing walks back from the line before next, dropping the comment run
+// that touches the header there, trailing blank lines, and any comment run that
+// a blank line separates from the body. It loops because a file can end with
+// several such runs — channels.toml ends with two.
 func trimTrailing(lines []line, h, next int) int {
 	m := next - 1
 	isBlank := func(i int) bool { return lines[i].structural && lines[i].kind == kindBlank }
 	isComment := func(i int) bool { return lines[i].structural && lines[i].kind == kindComment }
+	for next < len(lines) && m > h && isComment(m) {
+		m--
+	}
 	for {
 		for m > h && isBlank(m) {
 			m--
@@ -441,13 +446,16 @@ func Body(src []byte, id string) ([]byte, error) {
 //
 // A block ends at a blank line with only comments after it. Comments at the end
 // of the new body are the block's own, and past that line the next edit would
-// not find them, so the blank lines above them are taken out.
+// not find them, so the blank lines above them are taken out. Where the next
+// table follows directly, they get a blank line below, or they would be its.
 func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 	start, end, err := BodySpan(src, id)
 	if err != nil {
 		return nil, err
 	}
-	body = normalise(body, dominantEOL(src))
+	eol := dominantEOL(src)
+	body = normalise(body, eol)
+	apart := false
 	for {
 		out := splice(src, start, end, body)
 		in, err := Body(out, id)
@@ -458,6 +466,11 @@ func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 		comments := bytes.TrimLeft(rest, " \t\r\n")
 		if len(comments) == 0 {
 			return out, nil
+		}
+		if len(comments) == len(rest) && !apart {
+			apart = true
+			body = append(bytes.TrimRight(body, "\r\n"), eol+eol...)
+			continue
 		}
 		if len(comments) == len(rest) {
 			return nil, fmt.Errorf("%w: the end of the new settings would be left outside the %q block", ErrUnsupported, id)
@@ -516,8 +529,9 @@ func AppendBlock(src []byte, block []byte) []byte {
 }
 
 // SetKeyInBlock sets one key inside a table, preserving the position of every
-// other key and every in-block comment. A commented-out `# port = 587` is not
-// the key: only structural lines count.
+// other key and every in-block comment, the ones beside the old value included;
+// see setValue. A commented-out `# port = 587` is not the key: only structural
+// lines count.
 func SetKeyInBlock(src []byte, id, key, value string) ([]byte, error) {
 	start, end, err := BodySpan(src, id)
 	if err != nil {
@@ -525,7 +539,6 @@ func SetKeyInBlock(src []byte, id, key, value string) ([]byte, error) {
 	}
 	eol := dominantEOL(src)
 	body := src[start:end]
-	assign := key + " = " + value
 
 	lines := scan(body)
 	for i, l := range lines {
@@ -536,22 +549,23 @@ func SetKeyInBlock(src []byte, id, key, value string) ([]byte, error) {
 		if !ok || name != key {
 			continue
 		}
-		// The whole value, not just its first line: a hand-written
-		// `key = [` array spread over several lines would otherwise keep its
-		// continuation lines and its closing bracket, and the result would not
-		// parse — a rotate or revoke on such a caller failed with a TOML error
-		// nobody could act on.
+		// The whole value, not just its first line: a hand-written `key = [`
+		// array can be spread over several.
 		valueEnd := logicalEnd(lines, i)
-		// Keep whatever terminator the line already had.
-		repl := []byte(assign)
-		if bytes.HasSuffix(body[l.start:valueEnd], []byte("\n")) {
-			repl = append(repl, []byte(eol)...)
+		repl, err := setValue(body[l.start:valueEnd], value, eol)
+		if err != nil {
+			return nil, fmt.Errorf("%w: cannot find the value of %q: %v", ErrUnsupported, key, err)
 		}
 		return splice(src, start+l.start, start+valueEnd, repl), nil
 	}
 
-	// Absent: insert at the top of the body, where a reader looks first.
-	return splice(src, start, start, []byte(assign+eol)), nil
+	// Absent: insert at the top of the body, where a reader looks first. The
+	// header may be the last line of a file that does not end in a newline.
+	assign := key + " = " + value + eol
+	if !bytes.HasSuffix(src[:start], []byte("\n")) {
+		assign = eol + assign
+	}
+	return splice(src, start, start, []byte(assign)), nil
 }
 
 // KeyLine is one `key = value` assignment found in a block body.
