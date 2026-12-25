@@ -48,8 +48,9 @@ type watchedFile struct {
 	loaded   string
 	reported string
 
-	// seen is the hash the previous poll read. A change is acted on once two
-	// polls in a row agree on it.
+	// seen is the hash the previous poll read, or "" if it read nothing or the
+	// dashboard has saved since. A change is acted on once two polls in a row
+	// agree on it.
 	seen string
 
 	// saved holds the hashes of what the dashboard has written since the last
@@ -228,7 +229,12 @@ func (f *watchedFile) check(polling bool) {
 		f.reportFailure("unread:"+err.Error(), f.what+" unreadable; keeping previous set, will retry", err)
 		return
 	}
-	settled := polling && hash == f.seen
+	// A save since the last poll means the file changed since then, whatever it
+	// reads as now, so the two polls either side of one settle nothing between
+	// them. True of a save that is refused or fails to load as much as of one
+	// that loads.
+	settled := polling && len(saved) == 0 && hash == f.seen
+	f.seen = ""
 	if polling {
 		f.seen = hash
 	}

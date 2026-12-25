@@ -263,6 +263,93 @@ func TestDashboardSaveDoesNotWaveThroughAHandEdit(t *testing.T) {
 	})
 }
 
+// A save between two polls means the file changed between them, so two reads that
+// agree across it say nothing about whether it has stopped. Here a hand copy of
+// a longer file is caught at exactly the bytes the poll before the save read.
+func TestPollsEitherSideOfADashboardSaveDoNotSettleAFile(t *testing.T) {
+	const (
+		first = chansNtfy
+		saved = chansNtfy + chansEmail
+	)
+	start := func(t *testing.T) *reloadRig {
+		r := newReloadRig(t)
+		write(t, r.chansPath, first)
+		r.poll(1)
+		r.ReloadChannelsNow([]byte(saved))
+		return r
+	}
+	check := func(t *testing.T, r *reloadRig) {
+		t.Helper()
+		r.poll(1)
+		write(t, r.chansPath, saved+"# the rest of the copy\n")
+		r.poll(2)
+		for _, ids := range r.handed {
+			if len(ids) < 2 {
+				t.Errorf("outbox handed %v; the short set deletes email's queue", r.handed)
+				return
+			}
+		}
+	}
+
+	t.Run("save loaded by its wake-up", func(t *testing.T) {
+		r := start(t)
+		write(t, r.chansPath, saved+"# as saved\n")
+		r.ReloadChannelsNow([]byte(saved + "# as saved\n"))
+		r.loadSaved()
+		write(t, r.chansPath, first)
+		check(t, r)
+	})
+	t.Run("copy overtakes the wake-up", func(t *testing.T) {
+		r := start(t)
+		r.loadSaved()
+		check(t, r)
+	})
+	t.Run("poll beats the wake-up", func(t *testing.T) {
+		r := start(t)
+		check(t, r)
+	})
+}
+
+// Nobody knows what the file held while it would not read, so the reads either
+// side of the failure are not two in a row.
+func TestFailedReadStartsSettlingAgain(t *testing.T) {
+	r := newReloadRig(t)
+	path := r.keysFile.path
+	write(t, path, keysB)
+	r.poll(1)
+	r.keysFile.path = filepath.Join(t.TempDir(), "gone")
+	r.poll(1)
+	r.keysFile.path = path
+	r.poll(1)
+	if r.accepts(keyB) {
+		t.Error("loaded on one read after a failed one")
+	}
+	r.poll(1)
+	if !r.accepts(keyB) {
+		t.Error("never loaded once the file read twice in a row")
+	}
+}
+
+// The page answering a delete can render while the watcher is half-way through
+// loading it: no longer waiting, not yet live.
+func TestBlankSaveIsNotRefusedWhileItLoads(t *testing.T) {
+	r := newReloadRig(t)
+	load, asked := r.keysFile.load, false
+	r.keysFile.load = func(src []byte) error {
+		asked = true
+		if r.RefusesKeys(src) {
+			t.Error("the dashboard's own delete was reported as a damaged file")
+		}
+		return load(src)
+	}
+	write(t, r.keysPath, "")
+	r.ReloadKeysNow(nil)
+	r.loadSaved()
+	if !asked || r.accepts(keyA) {
+		t.Fatal("the save did not load")
+	}
+}
+
 func TestWatchLoadsADashboardSaveBetweenPolls(t *testing.T) {
 	r := newReloadRig(t)
 	ctx, cancel := context.WithCancel(context.Background())

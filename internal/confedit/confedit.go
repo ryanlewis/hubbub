@@ -48,8 +48,8 @@ type File struct {
 
 // Read returns the file's current bytes and an ETag over them.
 //
-// The ETag is a content hash, not an mtime. mtime is what the config watcher
-// already polls, and two writes inside one filesystem timestamp tick are
+// The ETag is a content hash, not an mtime, for the same reason the config
+// watcher compares content: two writes inside one filesystem timestamp tick are
 // precisely the racing case an optimistic check has to catch.
 func (f *File) Read() (src []byte, etag string, err error) {
 	src, err = os.ReadFile(f.Path)
