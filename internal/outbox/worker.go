@@ -115,8 +115,8 @@ func (w *worker) configure(ch ChannelRuntime) {
 // forgetLimitsLocked is for when the channel's own settings have changed. A rate
 // limit is about the server and the account that were refused, so it lets go of
 // all it held, on disk too, or the next worker would take it up again. The message
-// being sent is left to reschedule, which can be writing its file right now. Caller
-// holds w.mu.
+// being sent is left to reschedule: that writes the file without w.mu, and two
+// writers would share one temp file. Caller holds w.mu.
 func (w *worker) forgetLimitsLocked() {
 	w.park, w.changed = hold{}, true
 	names, err := w.sp.list()
