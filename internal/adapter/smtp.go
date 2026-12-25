@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
@@ -31,8 +30,9 @@ import (
 // Written against net/smtp rather than a mailer library, on purpose. What a
 // library adds here is API sugar over four stdlib packages that already do the
 // work — net/smtp for the conversation, mime/multipart for the body,
-// mime/quotedprintable for the encoding, mime for the header words — and the
-// module graph stays at two entries.
+// mime/quotedprintable for the encoding, net/mail for the addresses — and the
+// module graph stays at two entries. Only the text headers have an encoder here;
+// headerText says why.
 //
 // The one thing net/smtp does not give us is context: smtp.SendMail dials,
 // talks and returns with no way to cancel, so the per-attempt timeout the
@@ -287,10 +287,11 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 		se.Undelivered = errors.As(err, &reply) && reply.Code >= 500
 		return se
 	}
-	// A QUIT that fails after the server accepted the message is not a
-	// delivery failure, and reporting one would re-queue a mail already in the
-	// recipient's inbox.
-	_ = c.Quit()
+	// Said, but not waited for: the server has the message, and nothing it does
+	// about the QUIT can change that. c.Quit would hold the outcome back for a
+	// server that is slow to answer, and a direct send whose window closed
+	// meanwhile would be reported as cut off.
+	_ = c.Text.PrintfLine("QUIT")
 	return nil
 }
 
@@ -410,16 +411,10 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 	}
 
 	var msg bytes.Buffer
-	header := func(k, v string) { fmt.Fprintf(&msg, "%s: %s\r\n", k, v) }
+	header := func(k, v string) { writeHeader(&msg, k, v) }
 	header("From", a.fromHeader)
 	header("To", a.toHeader)
-	// QEncoding encodes anything outside printable ASCII, which is also what
-	// makes header injection impossible here: a CR or LF is below 0x20, so a
-	// title carrying one comes out as =0D=0A inside an encoded word instead of
-	// starting a header of the caller's choosing. Titles are already stripped
-	// of control characters at ingest; this is the second lock on the door
-	// that matters most.
-	header("Subject", mime.QEncoding.Encode("utf-8", subjectFor(n)))
+	header("Subject", headerText("Subject", subjectFor(n)))
 	header("Date", sent.Format(time.RFC1123Z))
 	header("Message-ID", a.messageID(n))
 	header("MIME-Version", "1.0")
@@ -437,7 +432,7 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 		header("X-Priority", p.xPriority)
 	}
 	if len(n.Tags) > 0 {
-		header("Keywords", mime.QEncoding.Encode("utf-8", strings.Join(n.Tags, ", ")))
+		header("Keywords", headerText("Keywords", n.Tags...))
 	}
 	header("Content-Type", `multipart/alternative; boundary="`+mw.Boundary()+`"`)
 	msg.WriteString("\r\n")
@@ -448,6 +443,86 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 	// magnitude under what submission servers accept, so there is no length at
 	// which a valid notification would be refused for size.
 	return msg.Bytes(), nil
+}
+
+// maxHeaderLine is what RFC 2047 allows a line with an encoded word in it. RFC
+// 5322 asks for 78 on the others, and a server may refuse one over 998.
+const maxHeaderLine = 76
+
+// writeHeader folds a field where one space separates two words. Next to a second
+// space a mail reader would lose one of them, and a long run of spaces could end
+// up as a line of its own, which RFC 5322 forbids. The first word stays beside the
+// name even if it is too long for that line.
+func writeHeader(b *bytes.Buffer, name, value string) {
+	line, from := name+": "+value, len(name)+2
+	for len(line) > maxHeaderLine {
+		// The last such space that leaves the line short enough, or else the first.
+		fold := 0
+		for i := from; i < len(line)-1 && (fold == 0 || i <= maxHeaderLine); i++ {
+			if line[i] == ' ' && line[i-1] != ' ' && line[i+1] != ' ' {
+				fold = i
+			}
+		}
+		if fold == 0 {
+			break
+		}
+		b.WriteString(line[:fold] + "\r\n")
+		line, from = line[fold:], 1
+	}
+	b.WriteString(line + "\r\n")
+}
+
+// headerText makes a caller's texts fit for a header, as a list if there are more
+// than one: as they are if a mail reader gets them back that way, and in RFC 2047
+// encoded words if not. That is anything outside printable ASCII, a space at either
+// end, and what looks like an encoded word itself. The spaces matter in every text
+// of a list: beside the one after the comma they would leave nowhere to fold.
+//
+// It is also what makes header injection impossible here: a title carrying a CR
+// or LF comes out as =0D=0A inside an encoded word instead of starting a header
+// of the caller's choosing. Titles are already stripped of control characters at
+// ingest; this is the second lock on the door that matters most.
+//
+// mime.QEncoding looks only for the first of the three, and does not leave room
+// for the field's name on the first line.
+func headerText(name string, texts ...string) string {
+	s := strings.Join(texts, ", ")
+	odd := func(r rune) bool { return r < ' ' || r > '~' }
+	spaced := func(text string) bool { return strings.Trim(text, " ") != text }
+	if !strings.ContainsFunc(s, odd) && !strings.Contains(s, "=?") && !slices.ContainsFunc(texts, spaced) {
+		return s
+	}
+	const start, end = "=?utf-8?q?", "?="
+	var b strings.Builder
+	b.WriteString(start)
+	used := len(name) + 2 + len(start)
+	for _, r := range s {
+		enc := encodeRune(r, name == "Subject")
+		if used+len(enc)+len(end) > maxHeaderLine {
+			b.WriteString(end + " " + start)
+			used = 1 + len(start)
+		}
+		b.WriteString(enc)
+		used += len(enc)
+	}
+	b.WriteString(end)
+	return b.String()
+}
+
+// encodeRune leaves what RFC 2047 allows. In a header that is only text, that is
+// all printable ASCII but its own three signs, and mail rules rely on it: many look
+// for "[URGENT]" without decoding the subject. In any other it is less. Keywords is
+// a list, and a bare comma in an encoded word would end an entry there.
+func encodeRune(r rune, text bool) string {
+	switch {
+	case r == ' ':
+		return "_"
+	case text && r > ' ' && r <= '~' && !strings.ContainsRune("=?_", r):
+		return string(r)
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', strings.ContainsRune("!*+-/", r):
+		return string(r)
+	}
+	return strings.ReplaceAll(fmt.Sprintf(" % X", string(r)), " ", "=") // =C3=A9
 }
 
 func writeMIMEPart(mw *multipart.Writer, contentType string, body []byte) error {
