@@ -102,6 +102,29 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # -race is the run that matters here: the outbox is workers plus atomic
+      # config swaps, and a data race there is a lost or duplicated delivery.
+      - name: Test
+        run: go test -race ./...
+
+  # Beside the tests, not before them: none of this needs their result, and the
+  # tests alone take most of a run.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The workflow is in the cache key to keep it apart from that of the tests.
+      # Under one key the job that ends first saves for both, and that is this
+      # one: the tests would then build everything for -race again in every run,
+      # until the next Go release.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/ci.yml
+
       - name: Formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -116,11 +139,6 @@ jobs:
 
       - name: Build
         run: go build ./...
-
-      # -race is the run that matters here: the outbox is workers plus atomic
-      # config swaps, and a data race there is a lost or duplicated delivery.
-      - name: Test
-        run: go test -race ./...
 
       # The deploy artefact is a static Linux binary; catching a
       # cross-compilation break in CI beats catching it mid-deploy. The settings
@@ -141,10 +159,10 @@ jobs:
           go mod verify
           git diff --exit-code go.mod go.sum
 
-      # Exit-code gate: a reachable vulnerability fails the job. Renovate only
-      # bumps modules and never touches the go directive, so nothing else in the
-      # repo would notice the standard library going stale underneath it — which
-      # is how the floor sat on 1.26.1 with twenty reachable advisories.
+      # Exit-code gate: a reachable vulnerability fails the job. The floor once
+      # sat on 1.26.1 with twenty reachable advisories, and nothing in the repo
+      # noticed the standard library going stale underneath it. Renovate bumps the
+      # go directive since, but its PR can be left lying, and only this turns red.
       #
       # Pinned like every other dependency: `@latest` would fetch and execute a
       # release nobody in this repo has seen, and buys nothing, since the
