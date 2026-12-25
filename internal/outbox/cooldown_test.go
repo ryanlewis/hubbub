@@ -650,6 +650,19 @@ func TestOrderAfterALongLimit(t *testing.T) {
 	}
 }
 
+// With nothing else to send, those refused more than once take turns.
+func TestRefusedMessagesTakeTurns(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(3*time.Minute, "r_1", "r_2", "r_3")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3")
+	for range 12 {
+		workOff(w)
+		pass(t, w, 3*time.Minute)
+	}
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_2", "r_3", "r_3", "r_1", "r_2", "r_3", "r_1", "r_2", "r_3")
+}
+
 // A 5xx or a timeout costs no message its place, not even next to a rate limit.
 func TestAnOutageDrainsOldestFirst(t *testing.T) {
 	dir := t.TempDir()
@@ -709,6 +722,28 @@ func TestRefusedMessageExpiresAheadOfItsTurn(t *testing.T) {
 	}
 }
 
+// blockRewrite puts a directory where the new version of a message would be written.
+func blockRewrite(t *testing.T, sp *spool, reqID string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(sp.dir, requestFile(t, sp, reqID)+tempSuffix, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The running worker goes by the new settings even if the file still says to wait.
+func TestChangeOfSettingsHoldsWhenItCannotBeStored(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2")
+	workOff(w)
+	blockRewrite(t, w.sp, "r_1")
+	w.configure(ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}})
+	fa.fn = nil
+	workOff(w)
+	wantCalls(t, fa, "r_1", "r_1", "r_2")
+}
+
 // The files are changed one at a time and can fail to be. What was not changed
 // waits again after a restart. Nothing is lost or sent twice.
 func TestInterruptedChangeOfSettingsLosesNothing(t *testing.T) {
@@ -722,10 +757,7 @@ func TestInterruptedChangeOfSettingsLosesNothing(t *testing.T) {
 	}
 	workOff(w)
 	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_2")
-	// A directory where the new r_2 is to be written.
-	if err := os.MkdirAll(filepath.Join(w.sp.dir, requestFile(t, w.sp, "r_2")+tempSuffix, "x"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	blockRewrite(t, w.sp, "r_2")
 	w.configure(ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}})
 	if left := w.park.left(time.Now()); left > 0 {
 		t.Errorf("parked for another %v after the change", left)
