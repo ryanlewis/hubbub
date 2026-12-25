@@ -23,13 +23,26 @@ import (
 )
 
 const (
-	// maxBodyBytes rejects before buffering. It has to clear notify.MaxHTMLLen
-	// with room for JSON escaping, or the field-level cap would be unreachable
-	// and an over-length html body would surface as "unexpected EOF" instead of
-	// the error naming the field. Only an authenticated caller gets this far,
-	// but one over the rate cap does too: this limit, not the cap, is what
-	// bounds the work a rejected request costs.
-	maxBodyBytes = 2 * notify.MaxHTMLLen
+	// maxBodyBytes rejects before buffering. It has to clear the field limits
+	// however the caller's JSON library writes the text, or an alert within them is
+	// refused for its escapes. The longest way to write a byte is \u00XX, six for
+	// one; other text is at most three for one, as \uXXXX stands for at least two
+	// bytes of UTF-8. Python escapes everything but ASCII unless told not to. So:
+	//
+	//	title    256
+	//	message  4,096
+	//	html     131,072
+	//	tags     16 x 64 = 1,024
+	//	         136,448 x 6 = 818,688
+	//
+	// and 64 KB for what has no limit of its own: the names of the fields and
+	// channels, and the white space. 884,224 in all. Control characters do not
+	// count towards a field, as they are stripped before it is measured.
+	//
+	// Only an authenticated caller gets this far, but one over the rate cap does
+	// too: this limit, not the cap, is what bounds the work a rejected request
+	// costs.
+	maxBodyBytes = 6*(notify.MaxTitleLen+notify.MaxMessageLen+notify.MaxHTMLLen+notify.MaxTags*notify.MaxTagLen) + 64<<10
 	// maxClaimedIPBytes bounds the untrusted X-Forwarded-For copied into the
 	// delivery log. The auth-failure line is written with no rate cap in front of
 	// it, so an unauthenticated caller would otherwise choose the size of every

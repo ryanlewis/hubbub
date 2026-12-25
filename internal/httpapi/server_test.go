@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -14,10 +15,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/ryanlewis/hubbub/internal/config"
 	"github.com/ryanlewis/hubbub/internal/dlog"
 	"github.com/ryanlewis/hubbub/internal/metrics"
+	"github.com/ryanlewis/hubbub/internal/notify"
 	"github.com/ryanlewis/hubbub/internal/outbox"
 )
 
@@ -318,6 +321,65 @@ func capServer(t *testing.T, limit int) (s *Server, dir string, delivered *atomi
 }
 
 const goodBody = `{"title":"a","message":"b","channels":["ntfy"]}`
+
+// escaped writes every character of s as \uXXXX, the longest way JSON has.
+func escaped(s string) string {
+	var b strings.Builder
+	for _, u := range utf16.Encode([]rune(s)) {
+		fmt.Fprintf(&b, `\u%04x`, u)
+	}
+	return b.String()
+}
+
+// The limits are on the text of the fields. How a caller's JSON library writes that
+// text, or lays out the object, must not decide whether an alert gets through.
+func TestAnAlertWithinTheFieldLimitsIsNeverTooLarge(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer up.Close()
+	mux := newTestServer(t, up.URL, "").PublicMux()
+
+	asIs := func(s string) string { return s }
+	for _, tc := range []struct {
+		name, char string
+		write      func(string) string
+	}{
+		{"ASCII", "a", asIs},
+		{"ASCII, escaped", "a", escaped},
+		{"Cyrillic", "Ж", asIs},
+		{"Cyrillic, escaped", "Ж", escaped},
+		{"three bytes, escaped", "語", escaped},
+		{"four bytes, escaped", "🔥", escaped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := func(name string, max int) string {
+				return `"` + tc.write(name) + `"` + " : \"" + tc.write(strings.Repeat(tc.char, max/len(tc.char))) + `"`
+			}
+			tag := `"` + tc.write(strings.Repeat(tc.char, notify.MaxTagLen/len(tc.char))) + `"`
+			body := func(html int) string {
+				return "{\n\t" + strings.Join([]string{
+					field("title", notify.MaxTitleLen),
+					field("message", notify.MaxMessageLen),
+					field("html", html),
+					`"tags" : [` + strings.Repeat(tag+",\n\t\t", notify.MaxTags-1) + tag + `]`,
+					`"priority" : "` + tc.write("default") + `"`,
+					`"channels" : ["` + tc.write("ntfy") + `"]`,
+				}, ",\n\t") + "\n}\n"
+			}
+			if rec, _ := post(t, mux, "/v1/notify", devKey, body(notify.MaxHTMLLen)); rec.Code != http.StatusOK {
+				t.Errorf("with every field at its limit: %d %s", rec.Code, rec.Body)
+			}
+			rec, answer := post(t, mux, "/v1/notify", devKey, body(notify.MaxHTMLLen+len(tc.char)))
+			if msg, _ := answer["error"].(string); rec.Code != http.StatusBadRequest || !strings.HasPrefix(msg, "html exceeds") {
+				t.Errorf("with one character more: %d %s, want the field named", rec.Code, rec.Body)
+			}
+		})
+	}
+
+	rec, answer := post(t, mux, "/v1/notify", devKey, `{"html":"`+strings.Repeat("a", maxBodyBytes)+`"}`)
+	if msg, _ := answer["error"].(string); rec.Code != http.StatusBadRequest || !strings.HasPrefix(msg, "request body exceeds") {
+		t.Errorf("over the body limit: %d %s", rec.Code, rec.Body)
+	}
+}
 
 // Every key shares the cap, so one caller's malformed requests must leave it for
 // the others. They keep their own answer once it is spent, too.
