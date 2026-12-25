@@ -17,9 +17,7 @@ func write(t *testing.T, path, content string) {
 }
 
 func TestLoadKeysStringAndArray(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "keys.toml")
-	write(t, p, `
+	ring, err := ParseKeys([]byte(`
 [claude]
 key = "nh_aaaaaaaaaaaaaaaa"
 channels = ["ntfy", "email"]
@@ -28,8 +26,7 @@ channels = ["ntfy", "email"]
 [backup-host]
 key = ["nh_bbbbbbbbbbbbbbbb", "nh_cccccccccccccccc"]
 channels = ["ntfy"]
-`)
-	ring, err := LoadKeys(p)
+`), "keys.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,9 +41,7 @@ channels = ["ntfy"]
 }
 
 func TestLoadKeysRejectsDuplicatesAndShortKeys(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "keys.toml")
-	write(t, p, `
+	if _, err := ParseKeys([]byte(`
 [a]
 key = "nh_dddddddddddddddd"
 channels = []
@@ -54,29 +49,48 @@ channels = []
 [b]
 key = "nh_dddddddddddddddd"
 channels = []
-`)
-	if _, err := LoadKeys(p); err == nil {
+`), "keys.toml"); err == nil {
 		t.Error("duplicate key must be rejected")
 	}
-	write(t, p, "[a]\nkey = \"short\"\nchannels = []\n")
-	if _, err := LoadKeys(p); err == nil {
+	if _, err := ParseKeys([]byte("[a]\nkey = \"short\"\nchannels = []\n"), "keys.toml"); err == nil {
 		t.Error("short key must be rejected")
 	}
 }
 
 func TestLoadKeysRejectsUnknownField(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "keys.toml")
-	write(t, p, "[a]\nkey = \"nh_aaaaaaaaaaaaaaaa\"\nchannels = []\nchannel = [\"ntfy\"]\n")
-	if _, err := LoadKeys(p); err == nil {
+	if _, err := ParseKeys([]byte("[a]\nkey = \"nh_aaaaaaaaaaaaaaaa\"\nchannels = []\nchannel = [\"ntfy\"]\n"), "keys.toml"); err == nil {
 		t.Error("a typo'd field must fail the load rather than be silently ignored")
 	}
 }
 
+// Nothing acts on these settings yet, but a file that has them must go on loading.
+func TestInertCallerSettingsAreAccepted(t *testing.T) {
+	for _, tokens := range []string{`"nh_url_token_0123456789"`, `["nh_url_token_0123456789", "nh_url_token_9876543210"]`} {
+		ring, err := ParseKeys([]byte(`
+[hook]
+key = "nh_aaaaaaaaaaaaaaaa"
+url_token = `+tokens+`
+channels = ["ntfy"]
+max_per_hour = 5
+
+[hook.defaults]
+title = "a"
+`), "keys.toml")
+		if err != nil {
+			t.Fatalf("url_token = %s: %v", tokens, err)
+		}
+		if c, ok := ring.Lookup("nh_aaaaaaaaaaaaaaaa"); !ok || c.ID != "hook" {
+			t.Errorf("url_token = %s: the caller's key gives %+v", tokens, c)
+		}
+	}
+	// A url_token alone is enough of a credential for the file to load.
+	if _, err := ParseKeys([]byte("[hook]\nurl_token = \"nh_url_token_0123456789\"\nchannels = []\n"), "keys.toml"); err != nil {
+		t.Errorf("a caller with only a url_token: %v", err)
+	}
+}
+
 func TestLoadChannelsEnabledField(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, `
+	set, err := ParseChannels([]byte(`
 [ntfy]
 type = "ntfy"
 topic = "x"
@@ -85,8 +99,7 @@ topic = "x"
 type = "ntfy"
 topic = "y"
 enabled = false
-`)
-	set, err := LoadChannels(p)
+`), "channels.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,9 +114,6 @@ enabled = false
 	if ch.Adapter != nil {
 		t.Error("disabled channel must not be constructed (its config block is not validated)")
 	}
-	if got := len(set.Enabled()); got != 1 {
-		t.Errorf("Enabled() = %d channels, want 1", got)
-	}
 	if got := len(set.All()); got != 2 {
 		t.Errorf("All() = %d channels, want 2 (the outbox needs disabled ones to keep their spool)", got)
 	}
@@ -113,9 +123,7 @@ enabled = false
 // stripped — must not take the whole file, and every healthy channel with it,
 // out of service.
 func TestDisabledChannelWithBrokenConfigStillLoads(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, `
+	set, err := ParseChannels([]byte(`
 [good]
 type = "ntfy"
 topic = "x"
@@ -124,8 +132,7 @@ topic = "x"
 [retired]
 type = "ntfy"
 enabled = false
-`)
-	set, err := LoadChannels(p)
+`), "channels.toml")
 	if err != nil {
 		t.Fatalf("a disabled channel's incomplete config must not fail the load: %v", err)
 	}
@@ -138,16 +145,13 @@ enabled = false
 // read as unknown keys either — that would be the same "one bad block takes
 // the file down" failure by another route.
 func TestDisabledChannelKeepsUnvalidatedSettings(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, `
+	if _, err := ParseChannels([]byte(`
 [standby]
 type = "ntfy"
 enabled = false
 topic = "still here"
 some_setting_that_no_longer_exists = 42
-`)
-	if _, err := LoadChannels(p); err != nil {
+`), "channels.toml"); err != nil {
 		t.Errorf("a parked channel's stale settings must be tolerated: %v", err)
 	}
 }
@@ -155,10 +159,7 @@ some_setting_that_no_longer_exists = 42
 // A disabled block is still typo-checked on its type name — cheap, and it
 // catches the edit that would fail on re-enable.
 func TestDisabledChannelRejectsUnknownType(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, "[x]\ntype = \"carrier-pigeon\"\nenabled = false\n")
-	if _, err := LoadChannels(p); err == nil {
+	if _, err := ParseChannels([]byte("[x]\ntype = \"carrier-pigeon\"\nenabled = false\n"), "channels.toml"); err == nil {
 		t.Error("unknown adapter type must fail the load even when disabled")
 	}
 }
@@ -167,10 +168,7 @@ func TestDisabledChannelRejectsUnknownType(t *testing.T) {
 // so a copy-pasted caller lost its key on what logged as a clean reload. TOML
 // rejects duplicate keys at the parser, which is the guarantee relied on here.
 func TestDuplicateIDsRejected(t *testing.T) {
-	dir := t.TempDir()
-
-	keys := filepath.Join(dir, "keys.toml")
-	write(t, keys, `
+	if _, err := ParseKeys([]byte(`
 [backup-host]
 key = "nh_first_key_0123456789"
 channels = ["ntfy"]
@@ -178,13 +176,11 @@ channels = ["ntfy"]
 [backup-host]
 key = "nh_second_key_012345678"
 channels = ["ntfy"]
-`)
-	if _, err := LoadKeys(keys); err == nil {
+`), "keys.toml"); err == nil {
 		t.Error("a repeated caller id must fail the load, not silently drop the first block's keys")
 	}
 
-	chans := filepath.Join(dir, "channels.toml")
-	write(t, chans, `
+	if _, err := ParseChannels([]byte(`
 [ntfy]
 type = "ntfy"
 topic = "x"
@@ -192,17 +188,13 @@ topic = "x"
 [ntfy]
 type = "ntfy"
 topic = "y"
-`)
-	if _, err := LoadChannels(chans); err == nil {
+`), "channels.toml"); err == nil {
 		t.Error("a repeated channel id must fail the load")
 	}
 }
 
 func TestLoadChannelsRejectsUnknownType(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, "[x]\ntype = \"carrier-pigeon\"\n")
-	if _, err := LoadChannels(p); err == nil {
+	if _, err := ParseChannels([]byte("[x]\ntype = \"carrier-pigeon\"\n"), "channels.toml"); err == nil {
 		t.Error("unknown adapter type must fail the load")
 	}
 }
@@ -210,10 +202,7 @@ func TestLoadChannelsRejectsUnknownType(t *testing.T) {
 // An adapter's own settings are deferred-decoded, so the unknown-key check has
 // to run after every block is built or a typo'd credential silently vanishes.
 func TestLoadChannelsRejectsUnknownAdapterSetting(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
-	write(t, p, "[ntfy]\ntype = \"ntfy\"\ntopic = \"x\"\ntoken_typo = \"tk_secret\"\n")
-	if _, err := LoadChannels(p); err == nil {
+	if _, err := ParseChannels([]byte("[ntfy]\ntype = \"ntfy\"\ntopic = \"x\"\ntoken_typo = \"tk_secret\"\n"), "channels.toml"); err == nil {
 		t.Error("a typo'd adapter setting must fail the load, not be silently dropped")
 	}
 }
@@ -222,8 +211,6 @@ func TestLoadChannelsRejectsUnknownAdapterSetting(t *testing.T) {
 // at the config directory, where the drain scan read keys.toml and
 // channels.toml as long-expired items and deleted them.
 func TestLoadChannelsRejectsUnsafeIDs(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "channels.toml")
 	for name, id := range map[string]string{
 		"parent":    "..",
 		"self":      ".",
@@ -233,8 +220,7 @@ func TestLoadChannelsRejectsUnsafeIDs(t *testing.T) {
 		"backslash": `ntfy\prod`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			write(t, p, fmt.Sprintf("[%q]\ntype = \"ntfy\"\ntopic = \"x\"\n", id))
-			if _, err := LoadChannels(p); err == nil {
+			if _, err := ParseChannels([]byte(fmt.Sprintf("[%q]\ntype = \"ntfy\"\ntopic = \"x\"\n", id)), "channels.toml"); err == nil {
 				t.Errorf("channel id %q must fail the load: it is joined straight into a filesystem path", id)
 			}
 		})
@@ -423,14 +409,14 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 
 	// The paths inside the example config are written relative to the repo
 	// root, because that's where the documented `go run .` is invoked.
-	ring, err := LoadKeys(filepath.Join(root, cfg.KeysFile))
+	store, err := NewStore(&Config{
+		KeysFile:     filepath.Join(root, cfg.KeysFile),
+		ChannelsFile: filepath.Join(root, cfg.ChannelsFile),
+	})
 	if err != nil {
-		t.Fatalf("keys_file %q must load from the repo root: %v", cfg.KeysFile, err)
+		t.Fatalf("keys_file %q and channels_file %q must load from the repo root: %v", cfg.KeysFile, cfg.ChannelsFile, err)
 	}
-	set, err := LoadChannels(filepath.Join(root, cfg.ChannelsFile))
-	if err != nil {
-		t.Fatalf("channels_file %q must load from the repo root: %v", cfg.ChannelsFile, err)
-	}
+	ring, set := store.Keyring(), store.Channels()
 
 	// A permission naming a channel with no config block reports `disabled`,
 	// which is indistinguishable from a deliberate toggle — not a first run

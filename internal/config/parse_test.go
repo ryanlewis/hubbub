@@ -9,54 +9,6 @@ import (
 	"time"
 )
 
-// The admin dashboard validates a candidate edit before writing it, so both
-// loaders have to work from bytes. Going through a temp file instead would
-// leave a 0600 file full of live credentials in the config directory whenever
-// the process died mid-validation.
-func TestParseFromBytesMatchesLoadFromFile(t *testing.T) {
-	dir := t.TempDir()
-
-	keys := `
-[ops]
-key = "0123456789abcdef0123"
-channels = ["ntfy"]
-`
-	kp := filepath.Join(dir, "keys.toml")
-	write(t, kp, keys)
-	fromFile, err := LoadKeys(kp)
-	if err != nil {
-		t.Fatalf("LoadKeys: %v", err)
-	}
-	fromBytes, err := ParseKeys([]byte(keys), "candidate")
-	if err != nil {
-		t.Fatalf("ParseKeys: %v", err)
-	}
-	a, okA := fromFile.Lookup("0123456789abcdef0123")
-	b, okB := fromBytes.Lookup("0123456789abcdef0123")
-	if !okA || !okB || a.ID != b.ID {
-		t.Errorf("file and bytes disagree: %v/%v %+v %+v", okA, okB, a, b)
-	}
-
-	chans := `
-[ntfy]
-type = "ntfy"
-topic = "t"
-`
-	cp := filepath.Join(dir, "channels.toml")
-	write(t, cp, chans)
-	cFile, err := LoadChannels(cp)
-	if err != nil {
-		t.Fatalf("LoadChannels: %v", err)
-	}
-	cBytes, err := ParseChannels([]byte(chans), "candidate")
-	if err != nil {
-		t.Fatalf("ParseChannels: %v", err)
-	}
-	if len(cFile.IDs()) != 1 || len(cBytes.IDs()) != 1 || cFile.IDs()[0] != cBytes.IDs()[0] {
-		t.Errorf("file %v vs bytes %v", cFile.IDs(), cBytes.IDs())
-	}
-}
-
 // The error has to name what the operator is looking at, not a scratch path
 // they have never seen.
 func TestParseErrorsUseTheGivenName(t *testing.T) {
@@ -252,9 +204,14 @@ spool_dir = "s"
 	})
 }
 
-func TestLoadKeysReportsMissingFile(t *testing.T) {
-	if _, err := LoadKeys(filepath.Join(t.TempDir(), "nope.toml")); !os.IsNotExist(err) {
-		t.Errorf("err = %v, want a not-exist error", err)
+func TestNewStoreReportsAMissingFile(t *testing.T) {
+	keys, chans := filepath.Join(t.TempDir(), "keys.toml"), filepath.Join(t.TempDir(), "channels.toml")
+	for _, missing := range []string{keys, chans} {
+		_, err := NewStore(&Config{KeysFile: keys, ChannelsFile: chans})
+		if !os.IsNotExist(err) || !strings.Contains(err.Error(), missing) {
+			t.Errorf("err = %v, want %s reported as missing", err, missing)
+		}
+		write(t, missing, "")
 	}
 }
 

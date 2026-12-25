@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 
@@ -109,22 +108,13 @@ func ValidCallerID(id string) error {
 	return nil
 }
 
-// LoadKeys reads and parses a keys file.
-func LoadKeys(path string) (*Keyring, error) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ParseKeys(src, path)
-}
-
 // ParseKeys parses a keys file held in memory, reporting errors against name.
 //
-// Split out from LoadKeys so a candidate edit can be validated without going
-// near the filesystem. Validating through a temp file would leave a 0600 file
-// full of live bearer keys sitting in the config directory whenever the
-// process died between writing it and unlinking it — and it would report
-// failures against a path the operator has never seen.
+// It takes bytes so a candidate edit can be validated without going near the
+// filesystem. Validating through a temp file would leave a 0600 file full of
+// live bearer keys sitting in the config directory whenever the process died
+// between writing it and unlinking it — and it would report failures against a
+// path the operator has never seen.
 func ParseKeys(src []byte, name string) (*Keyring, error) {
 	if err := rejectCaseTwins(name, "caller", src); err != nil {
 		return nil, err

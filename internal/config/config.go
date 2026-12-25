@@ -33,10 +33,6 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
-func (d Duration) MarshalText() ([]byte, error) {
-	return []byte(d.String()), nil
-}
-
 type OpsConfig struct {
 	Port int `toml:"port"`
 	// Bind is the IP address the ops listener accepts on; empty is every

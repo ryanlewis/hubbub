@@ -260,7 +260,6 @@ type adminCaller struct {
 
 type adminKey struct {
 	Prefix   string
-	Full     string // only ever set on the page that just minted it
 	Position int    // in the caller's list, from 1; how a form names the key
 	Place    string // Position in words, only where another key looks the same
 }
