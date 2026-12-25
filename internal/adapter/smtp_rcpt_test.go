@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/textproto"
+	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -60,7 +65,12 @@ func TestSMTPRefusedRecipients(t *testing.T) {
 		"all refused, one limit":     {rcpt: answers{one: gone, two: full, three: limit}, kind: KindRateLimited, reason: limit},
 		"hanging up at the last":     {rcpt: answers{three: "421 4.3.2 shutting down"}, kind: KindRetryable, reason: "421"},
 		"hanging up on a refusal":    {rcpt: answers{one: gone, two: "421 4.3.2 shutting down"}, kind: KindRetryable, reason: "421"},
-		"dropped between two":        {rcpt: answers{one: gone, two: smtpDrop}, kind: KindRetryable, reason: "rcpt to"},
+		"dropped after a refusal":    {rcpt: answers{one: gone, two: smtpDrop}, kind: KindPermanent, reason: gone},
+		"gone, and dropped":          {rcpt: answers{two: gone + " " + smtpDrop}, kind: KindPermanent, reason: gone},
+		"last gone, and dropped":     {rcpt: answers{three: gone + " " + smtpDrop}, kind: KindPermanent, reason: gone},
+		"last full, and dropped":     {rcpt: answers{one: gone, three: full + " " + smtpDrop}, kind: KindRetryable, reason: full},
+		"last limit, and dropped":    {rcpt: answers{three: limit + " " + smtpDrop}, kind: KindRateLimited, reason: limit},
+		"dropped at DATA":            {rcpt: answers{one: gone}, more: map[string]string{"DATA": smtpDrop}, kind: KindRetryable, reason: "after 1 refused, the last with " + gone},
 		"dropped after one accepted": {rcpt: answers{two: smtpDrop}, kind: KindRetryable, reason: "rcpt to"},
 		"DATA refused":               {rcpt: answers{one: gone}, more: map[string]string{"DATA": "554 5.5.1 no"}, kind: KindPermanent, reason: "data: 554"},
 		"mail refused":               {rcpt: answers{one: gone}, more: map[string]string{"BODY": "451 4.3.0 later"}, kind: KindRetryable, reason: "body: 451"},
@@ -164,7 +174,36 @@ func TestSMTPSlowRefusalsEndWithTheAttempt(t *testing.T) {
 		t.Errorf("took %v, the attempt had a second", took)
 	}
 	wantUndelivered(t, err, true)
-	if se := err.(*SendError); se.Kind != KindRetryable || len(*missed) != 0 {
-		t.Errorf("kind = %v, missed %q; want it all tried again", se.Kind, *missed)
+	if se := err.(*SendError); se.Kind != KindRetryable || len(*missed) != 0 || !strings.Contains(se.Reason, "the last with 550 5.1.1 no such user") {
+		t.Errorf("err = %v, kind = %v, missed %q; want it all tried again, and the refusals named", se, se.Kind, *missed)
+	}
+}
+
+// Stopping the hub closes the connection too, and that is no answer to anything.
+func TestSMTPStoppedAfterARefusalIsRetried(t *testing.T) {
+	srv := newFakeSMTP(t, smtpScript{replies: map[string]string{
+		"RCPT <one@b.test>": "550 5.1.1 no such user",
+		"RCPT <two@b.test>": smtpHang,
+	}}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(200*time.Millisecond, cancel)
+	err := smtpToAll(t, srv, "one@b.test", "two@b.test").Send(ctx, mailNote())
+	var se *SendError
+	if !errors.As(err, &se) || se.Kind != KindRetryable {
+		t.Errorf("err = %+v, want it tried again", err)
+	}
+}
+
+func TestHungUp(t *testing.T) {
+	for want, errs := range map[bool][]error{
+		true:  {io.EOF, io.ErrUnexpectedEOF, &net.OpError{Op: "read", Err: syscall.ECONNRESET}, &net.OpError{Op: "write", Err: syscall.EPIPE}},
+		false: {os.ErrDeadlineExceeded, &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, textproto.ProtocolError("short response")},
+	} {
+		for _, err := range errs {
+			if got := hungUp(err); got != want {
+				t.Errorf("hungUp(%v) = %v", err, got)
+			}
+		}
 	}
 }

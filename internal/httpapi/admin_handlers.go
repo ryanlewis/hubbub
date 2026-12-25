@@ -374,6 +374,7 @@ func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 		RequestID: notify.NewRequestID(),
 		CreatedAt: time.Now().UTC(),
 	}
+	partial := s.Metrics.Partial(id)
 	results := s.dispatch(n, []string{id}, true)
 	_, result := statusFor(results)
 	s.Log.Append(dlog.Record{
@@ -384,7 +385,12 @@ func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 		Channels:  results,
 		Title:     n.Title,
 	})
-	s.ok(w, r, fmt.Sprintf("Test send to %q: %s (%s).", id, result, results[id]))
+	notice := fmt.Sprintf("Test send to %q: %s (%s).", id, result, results[id])
+	// It can have been another message at this moment. It is as true then.
+	if s.Metrics.Partial(id) > partial {
+		notice += " An address of this channel was refused. The service log says which one, and why."
+	}
+	s.ok(w, r, notice)
 }
 
 // --- callers ----------------------------------------------------------------

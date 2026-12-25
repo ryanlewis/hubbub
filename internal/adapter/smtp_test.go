@@ -46,7 +46,8 @@ type smtpScript struct {
 	// lands after the message's terminating dot, and TEXT for the first line of
 	// the message. smtpDrop and smtpHang are the server's two ways not to answer.
 	// THEN with smtpDrop closes the connection once the message is accepted.
-	// "RCPT <a@b.test>" is the answer for that address alone.
+	// "RCPT <a@b.test>" is the answer for that address alone. An answer that ends in
+	// smtpDrop is given, and then the connection is closed.
 	replies map[string]string
 	noTLS   bool // don't advertise STARTTLS, to test the downgrade refusal
 	// implicit speaks TLS from the first byte.
@@ -176,7 +177,12 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			reply, ok = s.script.replies[verb]
 		}
 		if ok && verb != "DATA" {
-			say("%s", reply)
+			answer, drop := strings.CutSuffix(reply, " "+smtpDrop)
+			say("%s", answer)
+			if drop {
+				conn.Close()
+				return
+			}
 			continue
 		}
 

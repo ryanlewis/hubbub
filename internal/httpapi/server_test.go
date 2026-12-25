@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,11 +123,13 @@ func TestNotifyDelivered(t *testing.T) {
 	}
 }
 
-// partAdapter delivers, but not to everyone.
-type partAdapter struct{}
+// partAdapter delivers, but not to everyone, unless it is set to all.
+type partAdapter struct{ all bool }
 
-func (partAdapter) Send(ctx context.Context, _ notify.Notification) error {
-	adapter.Missed(ctx, "someone@b.test", "550 5.1.1 <someone@b.test> no such user")
+func (p partAdapter) Send(ctx context.Context, _ notify.Notification) error {
+	if !p.all {
+		adapter.Missed(ctx, "someone@b.test", "550 5.1.1 <someone@b.test> no such user")
+	}
 	return nil
 }
 
@@ -160,6 +163,29 @@ func TestPartialDeliveryNamesNoAddress(t *testing.T) {
 	for where, text := range map[string]string{"the answer": rec.Body.String(), "recent": recent.Body.String(), "the delivery log": string(log), "the metrics": metrics} {
 		if strings.Contains(text, "someone") {
 			t.Errorf("the address is in %s: %s", where, text)
+		}
+	}
+}
+
+// Somebody who adds an address and presses the button is looking right then.
+func TestDashboardTestSaysThatAnAddressWasRefused(t *testing.T) {
+	s, _, _ := adminServer(t)
+	press := func() string {
+		t.Helper()
+		rec := adminPost(t, s, "/admin/channels/ntfy/test", adminEmail, url.Values{})
+		if rec.Code != http.StatusOK || !strings.Contains(banner(rec), "delivered (ok)") {
+			t.Fatalf("status %d: %s", rec.Code, banner(rec))
+		}
+		return banner(rec)
+	}
+	s.Metrics.PartialDelivery("ntfy") // an earlier one is not this one
+	for i, all := range []bool{true, false, false, true} {
+		if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: partAdapter{all}, Settings: [32]byte{byte(i + 1)}}}); err != nil {
+			t.Fatal(err)
+		}
+		got := press()
+		if strings.Contains(got, "address of this channel was refused") == all || strings.Contains(got, "someone@") {
+			t.Errorf("send %d, everyone got it: %v, but the page says %q", i, all, got)
 		}
 	}
 }

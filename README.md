@@ -120,6 +120,9 @@ Fire a test send through one channel end to end, from the ops port:
 curl -s -X POST localhost:2112/test/ntfy
 ```
 
+On an email channel with several addresses, `ok` means at least one of them, so
+look for the others in the log. The dashboard's test button says if one was refused.
+
 The API describes itself, including the channel ids this instance has:
 
 ```sh
@@ -293,7 +296,8 @@ connection anyway, so the channel would look configured and fail every send.
 full mailbox, a fault at the server or a bare "try again later" is retried with
 the usual backoff, and holds back only its own message. SMTP has no
 `Retry-After`, and the generic retry backoff tops out at five minutes — which
-against a provider's daily quota is just a busier way to keep being refused.
+against a provider's daily quota is just a busier way to keep being refused. With
+several addresses the channel is parked only if none of them was accepted.
 
 With several addresses in `to`, `ok` means that the mail server accepted the mail
 for at least one of them. An address it refuses does not get that alert later, not
@@ -302,6 +306,10 @@ second copy. So a server that turns a first mail away for a few minutes makes th
 address miss it. Only when all are refused is the mail tried again, if any of the
 refusals can pass. Give an address that must not miss an alert a channel of its own.
 There every refusal that can pass is retried.
+
+Two kinds of server need the list split into several channels. One that takes only
+so many addresses per mail refuses the rest each time, so they never get anything.
+One that hangs up when it refuses an address still stops the mail for all of them.
 
 When the mail went out to the others, each refused address is logged on stderr with
 the server's reason, and named nowhere else. The mail also counts in

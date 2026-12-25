@@ -66,6 +66,13 @@ func (m *Metrics) PartialDelivery(channel string) {
 	m.partial[channel]++
 }
 
+// Partial is the count of PartialDelivery so far.
+func (m *Metrics) Partial(channel string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.partial[channel]
+}
+
 func (m *Metrics) AuthFailure() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
