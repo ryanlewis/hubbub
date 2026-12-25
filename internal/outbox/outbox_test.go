@@ -521,6 +521,9 @@ func TestRegistryResolveAfterCancel(t *testing.T) {
 	if !reg.Resolve("r_x", "a", Outcome{Channel: "a", Status: "ok", OK: true}) {
 		t.Error("resolve with live waiter must report consumed")
 	}
+	if reg.Resolve("r_x", "a", Outcome{Channel: "a", Status: "ok", OK: true}) {
+		t.Error("a waiter takes one outcome; a second must report unconsumed")
+	}
 	reg.Cancel("r_x", []string{"a", "b"})
 	if reg.Resolve("r_x", "b", Outcome{Channel: "b", Status: "ok"}) {
 		t.Error("resolve after cancel must report unconsumed (worker owns the log line)")

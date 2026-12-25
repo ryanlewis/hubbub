@@ -35,10 +35,11 @@ func req(headers map[string]string) *http.Request {
 
 func TestAnonymousIsRedirectedToLogin(t *testing.T) {
 	g := guard(t, "ops@example.com")
-	rec := httptest.NewRecorder()
+	rec, r := httptest.NewRecorder(), req(nil)
+	r.URL.RawQuery = "tab=log"
 	g.Protect(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("the protected handler ran for an anonymous request")
-	})).ServeHTTP(rec, req(nil))
+	})).ServeHTTP(rec, r)
 
 	if rec.Code != http.StatusFound {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusFound)
@@ -47,8 +48,8 @@ func TestAnonymousIsRedirectedToLogin(t *testing.T) {
 	if !strings.HasPrefix(loc, loginPath) {
 		t.Errorf("Location = %q, want it to start with %q", loc, loginPath)
 	}
-	if !strings.Contains(loc, "redirect=%2Fadmin") {
-		t.Errorf("Location = %q, want it to carry the return path", loc)
+	if !strings.HasSuffix(loc, "redirect=%2Fadmin") {
+		t.Errorf("Location = %q, want it to carry the return path and nothing else", loc)
 	}
 }
 

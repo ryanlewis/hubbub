@@ -89,8 +89,13 @@ func TestTailscaleRefusesTaggedNodes(t *testing.T) {
 func TestTailscaleRefusesNonTailnetPeers(t *testing.T) {
 	// Loopback is what a local reverse proxy looks like. It must get no
 	// identity, or a public route through the proxy reaches /admin.
-	sock := fakeTailscaled(t, map[string]string{})
-	if id, ok := newTailscale(sock).Identify(tsRequest("127.0.0.1:41234")); ok {
+	// Nor does it get one from the address that the proxy says it speaks for.
+	sock := fakeTailscaled(t, map[string]string{
+		"100.65.0.1:51000": `{"Node":{},"UserProfile":{"ID":42,"LoginName":"ops@github"}}`,
+	})
+	r := tsRequest("127.0.0.1:41234")
+	r.Header.Set("X-Forwarded-For", "100.65.0.1:51000")
+	if id, ok := newTailscale(sock).Identify(r); ok {
 		t.Fatalf("loopback peer identified as %+v", id)
 	}
 }

@@ -35,7 +35,7 @@ channels = ["ntfy"]
 		t.Errorf("mid-rotation second key should resolve to backup-host, got %v %v", c, ok)
 	}
 	c, _ = ring.Lookup("nh_aaaaaaaaaaaaaaaa")
-	if !c.Permitted("email") || c.Permitted("discord") {
+	if !c.Permitted("email") || c.Permitted("discord") || c.Permitted("ntfy-urgent") {
 		t.Error("permission boundary wrong")
 	}
 }
@@ -52,8 +52,10 @@ channels = []
 `), "keys.toml"); err == nil {
 		t.Error("duplicate key must be rejected")
 	}
-	if _, err := ParseKeys([]byte("[a]\nkey = \"short\"\nchannels = []\n"), "keys.toml"); err == nil {
-		t.Error("short key must be rejected")
+	for key, ok := range map[string]bool{"nh_456789012345": false, "nh_4567890123456": true} {
+		if _, err := ParseKeys([]byte("[a]\nkey = \""+key+"\"\nchannels = []\n"), "keys.toml"); (err == nil) != ok {
+			t.Errorf("key of %d characters: err = %v", len(key), err)
+		}
 	}
 }
 
@@ -326,10 +328,15 @@ func TestStoreValidateBeforeSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Break the keys file: a half-written hand-edit must NOT blank creds.
-	write(t, keys, "[a]\nkey = \"nh_aaaaaaaa") // truncated mid-string
+	// Break both files: a half-written hand-edit must NOT blank creds, or leave the
+	// callers with nowhere to send to.
+	write(t, keys, "[a]\nkey = \"nh_aaaaaaaa")   // truncated mid-string
+	write(t, chans, "[ntfy]\ntype = \"ntfy\"\n") // no topic
 	store.pollOnce()
 	store.pollOnce()
+	if _, ok := store.Channels().Get("ntfy"); !ok {
+		t.Error("broken channels file must keep the previous channels")
+	}
 	if _, ok := store.Keyring().Lookup("nh_aaaaaaaaaaaaaaaa"); !ok {
 		t.Error("broken keys file must keep the previous keyring")
 	}
@@ -503,5 +510,16 @@ func TestAKeyMayAppearOnlyOnce(t *testing.T) {
 		if _, err := ParseKeys([]byte(src), "keys.toml"); err == nil || !strings.Contains(err.Error(), "key shared by callers") {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// A URL token is part of an address, so it is kept in more places than a key is.
+func TestURLTokenIsNotAKey(t *testing.T) {
+	ring, err := ParseKeys([]byte("[a]\nurl_token = \"nh_aaaaaaaaaaaaaaaa\"\nchannels = [\"ntfy\"]\n"), "keys.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := ring.Lookup("nh_aaaaaaaaaaaaaaaa"); ok {
+		t.Errorf("accepted as the key of %q", c.ID)
 	}
 }

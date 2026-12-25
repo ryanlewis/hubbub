@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,15 +109,19 @@ func TestSMTPGivesUpOnAConfirmation(t *testing.T) {
 }
 
 // Only the wait for the verdict is longer. A server that goes silent before the
-// message is out still ends with the attempt.
+// message is out, or stops taking it half-way, still ends with the attempt.
 func TestSMTPAttemptStillEndsBeforeTheMessageIsOut(t *testing.T) {
-	for _, verb := range []string{"EHLO", "MAIL", "RCPT", "DATA"} {
+	for _, verb := range []string{"EHLO", "MAIL", "RCPT", "DATA", "TEXT"} {
 		t.Run(verb, func(t *testing.T) {
 			t.Parallel()
 			_, a := smtpBy(t, tlsNone, smtpScript{replies: map[string]string{verb: smtpHang}})
+			note := mailNote()
+			if verb == "TEXT" {
+				note.HTML = strings.Repeat("<p>disk full</p>", 1<<20) // more than the sockets hold
+			}
 			ctx, _ := attempt(t)
 			start := time.Now()
-			wantUndelivered(t, a.Send(ctx, mailNote()), true)
+			wantUndelivered(t, a.Send(ctx, note), true)
 			if took := time.Since(start); took > 10*time.Second {
 				t.Errorf("took %v", took)
 			}

@@ -150,7 +150,11 @@ func TestSMTPSaysWhetherItCanHaveArrived(t *testing.T) {
 		}
 		a.addr = ln.Addr().String()
 		ln.Close()
-		wantUndelivered(t, a.Send(context.Background(), mailNote()), true)
+		err = a.Send(context.Background(), mailNote())
+		wantUndelivered(t, err, true)
+		if se := err.(*SendError); se.Kind != KindRetryable {
+			t.Errorf("kind = %v, want it tried again", se.Kind)
+		}
 	})
 	t.Run("no STARTTLS", func(t *testing.T) {
 		t.Parallel()

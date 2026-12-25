@@ -294,6 +294,13 @@ func TestRecentPrefersThePresentedKeyOverTheIdentity(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want the key's own 403 (body %s)", rec.Code, rec.Body)
 	}
+
+	req.Header.Set("Authorization", "Bearer nh_wrong_key_0123456789")
+	rec = httptest.NewRecorder()
+	s.PublicMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want the unknown key's own 401 (body %s)", rec.Code, rec.Body)
+	}
 }
 
 // The body is every caller's titles and caller ids — the same content the
@@ -326,13 +333,14 @@ func TestRecentRefusalsAreCountedApart(t *testing.T) {
 	}
 
 	getRecent(t, s, "/v1/recent", "nh_wrong_key_0123456789") // 401: credential
+	getRecent(t, s, "/v1/recent", "")                        // 401: none at all
 	getRecent(t, s, "/v1/recent", readerKey)                 // 200
 	got := s.Metrics.Render()
 	for _, want := range []string{
-		"notify_auth_failures_total 1",
+		"notify_auth_failures_total 2",
 		`notify_recent_reads_total{outcome="forbidden"} 1`,
 		`notify_recent_reads_total{outcome="ok"} 1`,
-		`notify_recent_reads_total{outcome="unauthorized"} 1`,
+		`notify_recent_reads_total{outcome="unauthorized"} 2`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)

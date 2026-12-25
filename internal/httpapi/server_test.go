@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -250,6 +251,99 @@ func TestNotifyAuthRequired(t *testing.T) {
 	rec, _ = post(t, s.PublicMux(), "/v1/notify", "nh_wrong_key_00000000", `{"title":"a","message":"b"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("bad key: %d", rec.Code)
+	}
+	// The first is what a script sends when its variable for the key is empty.
+	for _, header := range []string{"Bearer", "Digest " + devKey} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/notify", strings.NewReader(`{"title":"a","message":"b"}`))
+		req.Header.Set("Authorization", header)
+		rec := httptest.NewRecorder()
+		s.PublicMux().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: %d", header, rec.Code)
+		}
+	}
+}
+
+func TestPublicListenerHasNoOperatorRoutes(t *testing.T) {
+	s := newTestServer(t, "http://unused.invalid", "")
+	for path, method := range map[string]string{"/test/ntfy": "POST", "/metrics": "GET", "/admin": "GET"} {
+		rec := httptest.NewRecorder()
+		s.PublicMux().ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s = %d, want 404", method, path, rec.Code)
+		}
+	}
+}
+
+func TestLogKeepsOnlyTheStartOfALongClaimedAddress(t *testing.T) {
+	dir := t.TempDir()
+	s := newTestServerWithKeys(t, dir, "http://unused.invalid", "", "[dev]\nkey = \""+devKey+"\"\nchannels = []\n")
+	claimed := strings.Repeat("1", 10*maxClaimedIPBytes)
+	for path, method := range map[string]string{"/v1/notify": "POST", "/v1/recent": "GET"} {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("X-Forwarded-For", claimed)
+		s.PublicMux().ServeHTTP(httptest.NewRecorder(), req)
+	}
+	lines := readLog(t, filepath.Join(dir, "keys.toml"))
+	if len(lines) != 2 {
+		t.Fatalf("%d lines for two refusals", len(lines))
+	}
+	for _, l := range lines {
+		if got := l["claimedIp"]; got != claimed[:maxClaimedIPBytes]+"…" {
+			t.Errorf("logged %v", got)
+		}
+	}
+}
+
+// A script goes by the status alone, so an alert that reached nobody must not
+// share one with an alert that did.
+func TestStatusForEveryMixOfOutcomes(t *testing.T) {
+	const failed, evicted = "failed: 403", "dropped: evicted"
+	for _, tc := range []struct {
+		results []string
+		code    int
+		result  string
+	}{
+		{[]string{"ok", "ok"}, 200, "delivered"},
+		{[]string{"queued", "queued"}, 202, "queued"},
+		{[]string{failed, evicted}, 502, "failed"},
+		{[]string{evicted}, 502, "failed"},
+		{[]string{"disabled"}, 207, "partial"},
+		{[]string{"ok", "queued"}, 207, "partial"},
+		{[]string{"ok", failed}, 207, "partial"},
+		{[]string{"ok", evicted}, 207, "partial"},
+		{[]string{"queued", failed}, 207, "partial"},
+		{[]string{"disabled", failed}, 207, "partial"},
+	} {
+		results := map[string]string{}
+		for i, r := range tc.results {
+			results[strconv.Itoa(i)] = r
+		}
+		if code, result := statusFor(results); code != tc.code || result != tc.result {
+			t.Errorf("%q = %d %s, want %d %s", tc.results, code, result, tc.code, tc.result)
+		}
+	}
+}
+
+func TestRateLimiterWindowSlides(t *testing.T) {
+	start := time.Now()
+	rl := NewRateLimiter(2, time.Hour)
+	for _, step := range []struct {
+		at    time.Duration
+		ok    bool
+		retry time.Duration
+	}{
+		{0, true, 0},
+		{20 * time.Minute, true, 0},
+		{30 * time.Minute, false, 30 * time.Minute},
+		{59 * time.Minute, false, time.Minute}, // a refusal does not push it back
+		{60 * time.Minute, true, 0},
+		{61 * time.Minute, false, 19 * time.Minute},
+		{80 * time.Minute, true, 0},
+	} {
+		if ok, retry := rl.Allow(start.Add(step.at)); ok != step.ok || retry != step.retry {
+			t.Errorf("after %v: %v, retry in %v; want %v, %v", step.at, ok, retry, step.ok, step.retry)
+		}
 	}
 }
 
@@ -616,7 +710,9 @@ func TestHealthAndMetrics(t *testing.T) {
 func TestTestCTA(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer up.Close()
-	s := newTestServer(t, up.URL, "")
+	ntfy := "type = \"ntfy\"\nserver = \"" + up.URL + "\"\ntopic = \"tst\"\n"
+	s := newTestServer(t, up.URL, "[ntfy]\n"+ntfy+"[off]\nenabled = false\n"+ntfy)
+	s.Rate = NewRateLimiter(1, time.Hour)
 
 	rec, body := post(t, s.OpsMux(), "/test/ntfy", "", "")
 	if rec.Code != http.StatusOK {
@@ -629,6 +725,12 @@ func TestTestCTA(t *testing.T) {
 	rec, _ = post(t, s.OpsMux(), "/test/nope", "", "")
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("unknown channel test = %d, want 404", rec.Code)
+	}
+	if rec, _ = post(t, s.OpsMux(), "/test/off", "", ""); rec.Code != http.StatusConflict {
+		t.Errorf("disabled channel test = %d, want 409", rec.Code)
+	}
+	if rec, _ = post(t, s.PublicMux(), "/v1/notify", devKey, alert); rec.Code != http.StatusOK {
+		t.Errorf("alert after a test = %d, want 200: a test does not use up the cap", rec.Code)
 	}
 }
 

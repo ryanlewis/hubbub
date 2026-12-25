@@ -146,3 +146,15 @@ func TestOutboxGetsTheWholeChannel(t *testing.T) {
 		t.Errorf("the outbox gets %+v, want %+v", got, want)
 	}
 }
+
+func TestShutdownGraceCoversAnAttempt(t *testing.T) {
+	for attempt, want := range map[time.Duration]time.Duration{
+		10 * time.Second: 11 * time.Second,
+		29 * time.Second: 30 * time.Second,
+		time.Minute:      30 * time.Second,
+	} {
+		if got := shutdownGrace(attempt); got != want {
+			t.Errorf("attempt_timeout %v: %v, want %v", attempt, got, want)
+		}
+	}
+}
