@@ -19,11 +19,13 @@ type Kind int
 const (
 	// KindPermanent: the request won't get better; never retried.
 	KindPermanent Kind = iota
-	// KindRetryable: timeout / network error / 5xx; retried with backoff
-	// until TTL.
+	// KindRetryable: a timeout, a network error or a refusal that can pass; retried
+	// with backoff until TTL. Which refusals can pass is the channel's own: a 5xx
+	// from ntfy, but a 4xx from a mail server.
 	KindRetryable
-	// KindRateLimited: upstream 429; terminal per attempt, re-enqueued with
-	// NotBefore taken from Retry-After.
+	// KindRateLimited: the upstream names a send limit; nothing goes out on the
+	// channel before NotBefore. That is what the upstream asked for, or a setting
+	// of the channel where, as in SMTP, it cannot ask.
 	KindRateLimited
 )
 

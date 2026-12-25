@@ -33,7 +33,8 @@ func (s *ChannelSet) Get(id string) (*Channel, bool) {
 	return c, ok
 }
 
-// IDs returns all channel ids, sorted (feeds the OpenAPI enum later).
+// IDs returns all channel ids, sorted, so that the enum in the served spec does
+// not change its order between requests.
 func (s *ChannelSet) IDs() []string {
 	ids := make([]string, 0, len(s.byID))
 	for id := range s.byID {

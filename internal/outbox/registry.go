@@ -10,7 +10,7 @@ import (
 // delivery log by the worker otherwise.
 type Outcome struct {
 	Channel string
-	Status  string // "ok" | "failed: <reason>" | "dropped: expired" | "dropped: evicted"
+	Status  string // "ok" | "failed: <reason>" | "dropped: " and expired, evicted, corrupt or channel removed
 	OK      bool
 }
 
