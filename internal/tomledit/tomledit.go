@@ -387,15 +387,6 @@ func trimTrailing(lines []line, h, next int) int {
 	return m
 }
 
-// Block returns a table's whole block, comments included.
-func Block(src []byte, id string) ([]byte, error) {
-	start, end, err := Span(src, id)
-	if err != nil {
-		return nil, err
-	}
-	return src[start:end], nil
-}
-
 // Body returns a table's body — the part the dashboard puts in a textarea.
 func Body(src []byte, id string) ([]byte, error) {
 	start, end, err := BodySpan(src, id)
@@ -482,16 +473,6 @@ func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 	}
 }
 
-// ReplaceBlock swaps a table's whole block.
-func ReplaceBlock(src []byte, id string, block []byte) ([]byte, error) {
-	start, end, err := Span(src, id)
-	if err != nil {
-		return nil, err
-	}
-	block = normalise(block, dominantEOL(src))
-	return splice(src, start, end, block), nil
-}
-
 // RemoveBlock deletes a table's block, along with the blank line that
 // separated it from what follows so removals don't accumulate gaps.
 func RemoveBlock(src []byte, id string) ([]byte, error) {
@@ -571,14 +552,6 @@ func SetKeyInBlock(src []byte, id, key, value string) ([]byte, error) {
 	return splice(src, start, start, []byte(assign)), nil
 }
 
-// KeyLine is one `key = value` assignment found in a block body.
-type KeyLine struct {
-	Name  string
-	Value string // the raw TOML value text, trailing comment included
-	Start int    // byte offset of the assignment within the body
-	End   int    // byte offset just past the assignment's last newline
-}
-
 // logicalEnd extends a structural line's span over the continuation lines of a
 // value that does not fit on one line — a multi-line string, or an array with
 // its elements one per line. Those lines are not structural, and the assignment
@@ -592,36 +565,6 @@ func logicalEnd(lines []line, i int) int {
 		end = lines[j].end
 	}
 	return end
-}
-
-// KeyLines lists the structural assignments in a block body.
-//
-// Structural is the operative word: a commented-out `# password = "..."` is
-// not an assignment, and neither is a line inside a multi-line string that
-// happens to contain an equals sign.
-func KeyLines(body []byte) []KeyLine {
-	var out []KeyLine
-	lines := scan(body)
-	for i, l := range lines {
-		if !l.structural || l.kind != kindOther {
-			continue
-		}
-		name, ok := keyOf(body[l.start:l.end])
-		if !ok {
-			continue
-		}
-		// The span covers the whole value, however many lines it takes — see
-		// logicalEnd. keyOf already proved the first '=' in it is the assignment.
-		end := logicalEnd(lines, i)
-		_, rhs, _ := bytes.Cut(body[l.start:end], []byte("="))
-		out = append(out, KeyLine{
-			Name:  name,
-			Value: string(bytes.Trim(rhs, " \t\r\n")),
-			Start: l.start,
-			End:   end,
-		})
-	}
-	return out
 }
 
 // keyOf reads the bare key from a `key = value` line. Quoted keys are left

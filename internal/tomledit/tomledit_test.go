@@ -32,7 +32,7 @@ func exampleFiles(t *testing.T) map[string][]byte {
 }
 
 // TestRoundTripIsByteIdentical is the highest-value test in the package:
-// replacing a block with itself must not move a single byte. It runs over
+// replacing a body with itself must not move a single byte. It runs over
 // every table in every shipped example file.
 func TestRoundTripIsByteIdentical(t *testing.T) {
 	for name, src := range exampleFiles(t) {
@@ -42,23 +42,11 @@ func TestRoundTripIsByteIdentical(t *testing.T) {
 			continue
 		}
 		for _, id := range ids {
-			block, err := Block(src, id)
-			if err != nil {
-				t.Fatalf("%s: Block(%q): %v", name, id, err)
-			}
-			got, err := ReplaceBlock(src, id, block)
-			if err != nil {
-				t.Fatalf("%s: ReplaceBlock(%q): %v", name, id, err)
-			}
-			if !bytes.Equal(got, src) {
-				t.Errorf("%s: ReplaceBlock(%q, Block(...)) changed the file", name, id)
-			}
-
 			body, err := Body(src, id)
 			if err != nil {
 				t.Fatalf("%s: Body(%q): %v", name, id, err)
 			}
-			got, err = ReplaceBody(src, id, body)
+			got, err := ReplaceBody(src, id, body)
 			if err != nil {
 				t.Fatalf("%s: ReplaceBody(%q): %v", name, id, err)
 			}
@@ -588,8 +576,8 @@ topic = "t"
 	})
 }
 
-// A missed line here is a leaked password; a false positive corrupts a script
-// body. Both directions matter.
+// SetKeyInBlock finds a key the same way. A missed line here is a setting written
+// twice; a false positive corrupts a script body. Both directions matter.
 func TestKeyLines(t *testing.T) {
 	body := []byte(`type = "smtp"
 # password = "commented out, not an assignment"
@@ -630,9 +618,8 @@ tls = "starttls"  # trailing comment
 	}
 }
 
-// A span that stops at the first newline lets a caller rewrite half a value and
-// leave the rest — for the dashboard's masking, the half left behind is the
-// credential it just claimed to have hidden.
+// A span that stops at the first newline lets SetKeyInBlock rewrite half a value
+// and leave the rest behind.
 func TestKeyLinesSpanWholeValues(t *testing.T) {
 	body := []byte(`token = """
 multi-line-secret

@@ -35,7 +35,6 @@ func (s *oaSpec) schema(name string) *oaSchema {
 }
 
 type oaOperation struct {
-	OperationID string `json:"operationId"`
 	Summary     string `json:"summary"`
 	Description string `json:"description"`
 	// A pointer so "absent" and "present but empty" stay distinguishable:
@@ -84,11 +83,9 @@ type oaSchema struct {
 	Required    []string             `json:"required"`
 	// Pointers so a zero-valued limit is distinguishable from an absent one —
 	// "≤ 0 bytes" on every unconstrained field would be worse than no column.
-	MinLength *int     `json:"minLength"`
-	MinItems  *int     `json:"minItems"`
-	MaxItems  *int     `json:"maxItems"`
-	Minimum   *float64 `json:"minimum"`
-	Maximum   *float64 `json:"maximum"`
+	MaxItems *int     `json:"maxItems"`
+	Minimum  *float64 `json:"minimum"`
+	Maximum  *float64 `json:"maximum"`
 	// MaxBytes is an extension, not JSON Schema's maxLength, because every cap
 	// this server enforces is a *byte* cap (len on the Go string) and maxLength
 	// counts characters. Published as maxLength, a 256-emoji title validated

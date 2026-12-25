@@ -3,7 +3,6 @@ package config
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"sort"
 
 	"github.com/BurntSushi/toml"
@@ -42,17 +41,6 @@ func (s *ChannelSet) IDs() []string {
 	}
 	sort.Strings(ids)
 	return ids
-}
-
-// Enabled returns the enabled channels, sorted by id.
-func (s *ChannelSet) Enabled() []*Channel {
-	var chs []*Channel
-	for _, id := range s.IDs() {
-		if c := s.byID[id]; c.Enabled {
-			chs = append(chs, c)
-		}
-	}
-	return chs
 }
 
 type channelEnvelope struct {
@@ -94,25 +82,18 @@ func ValidChannelID(id string) error {
 	return nil
 }
 
-// LoadChannels parses and validates channels.toml, constructing every enabled
-// instance's adapter so a bad config block fails the whole load
-// (validate-before-swap keeps the previous set alive).
+// ParseChannels parses and validates a channels file held in memory,
+// constructing every enabled instance's adapter so a bad config block fails the
+// whole load (validate-before-swap keeps the previous set alive).
 //
 // A disabled instance is type-checked but NOT constructed: enabled = false is
 // how an operator parks a channel that has gone bad, usually while stripping
 // its now-stale settings, and that edit must not take the whole file — and
 // with it every healthy channel — down with it.
-func LoadChannels(path string) (*ChannelSet, error) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ParseChannels(src, path)
-}
-
-// ParseChannels parses a channels file held in memory, reporting errors
-// against name. See ParseKeys for why validation never goes through a temp
-// file: this one would leave SMTP passwords behind rather than bearer keys.
+//
+// Errors are reported against name. See ParseKeys for why validation never goes
+// through a temp file: this one would leave SMTP passwords behind rather than
+// bearer keys.
 func ParseChannels(src []byte, name string) (*ChannelSet, error) {
 	if err := rejectCaseTwins(name, "channel", src); err != nil {
 		return nil, err
