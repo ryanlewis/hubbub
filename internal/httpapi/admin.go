@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -46,20 +48,51 @@ const maskedValue = "••••••••"
 // is on disk".
 const maskedSecret = `"` + maskedValue + `"`
 
-// secretish reports whether a setting holds a credential.
+// newValue follows the mask of a credential that a confirmation would change,
+// which would otherwise read the same before and after.
+const newValue = " (new value)"
+
+// fileSettings says which values of a config file a browser may see.
 //
-// Erring towards masking is the right failure direction: masking a
-// non-secret is a small annoyance, while missing one puts a live password in
-// the DOM, in bfcache and in whatever the operator pastes into next — an
-// exposure the 0600 file on disk never had.
-func secretish(name string) bool {
-	n := strings.ToLower(name)
-	for _, s := range []string{"password", "token", "secret", "credential", "api_key", "apikey", "passphrase"} {
-		if n == s || strings.HasSuffix(n, "_"+s) || strings.Contains(n, s) {
-			return true
-		}
+// The list is of what is public because of what forgetting an entry costs. A
+// setting missing from it is masked, and somebody notices; one missing from a
+// list of secrets is a live password in the DOM, in bfcache and in whatever the
+// operator pastes into next — an exposure the 0600 file on disk never had.
+type fileSettings struct {
+	public []string
+	// keyPrefix shows the start of a credential, which is what matches a line
+	// of a diff against the row that asked for the change.
+	keyPrefix bool
+}
+
+var (
+	channelSettings = fileSettings{public: []string{"type", "enabled",
+		"server", "topic", // the topic can be a secret, and is shown on purpose
+		"host", "port", "username", "from", "from_name", "to", "tls", "helo", "rate_limit_cooldown",
+		"command", "args"}}
+	callerSettings = fileSettings{keyPrefix: true, public: []string{"channels", "recent", "max_per_hour",
+		"defaults", "title", "message", "priority", "tags"}}
+)
+
+// settingsOf picks the list for a file. It asks which file rather than taking
+// the list as an argument, so a file nobody considered here gets the strict one.
+func (s *Server) settingsOf(f *confedit.File) fileSettings {
+	if f == s.Admin.Channels {
+		return channelSettings
 	}
-	return false
+	return callerSettings
+}
+
+// hides reports whether the value a name leads to is kept from the browser: any
+// but one under names that are all public. A boolean or an empty string is
+// nobody's credential.
+func (fs fileSettings) hides(name []string, v any) bool {
+	if _, isBool := v.(bool); isBool || v == "" {
+		return false
+	}
+	return len(name) == 0 || slices.ContainsFunc(name, func(n string) bool {
+		return !slices.Contains(fs.public, strings.ToLower(n))
+	})
 }
 
 // adminLink reports whether the dashboard belongs in this visitor's navigation.
@@ -207,7 +240,7 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Actor:   id.Email,
 	}
 	if err := s.fillAdminState(v); err != nil {
-		v.Error = strings.TrimSpace(v.Error + "\n" + err.Error())
+		v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
 	}
 
 	// The dashboard displays live credentials and drives state changes, so it
@@ -306,40 +339,66 @@ func prefixOf(key string) string {
 
 // --- masking ----------------------------------------------------------------
 
-// maskSecrets replaces the credentials in a block's settings with a sentinel for
-// display, and touches nothing else, so that text sent back unchanged is the
-// text on disk. Only string values are masked: a non-string setting is not a
-// password, and replacing one would produce a body that no longer type-checks.
+// maskSecrets replaces the credentials in a channel's settings with a sentinel
+// for display, and touches nothing else, so that text sent back unchanged is the
+// text on disk.
 func maskSecrets(body []byte) ([]byte, error) {
-	values, err := settingValues(body)
+	values, err := settingValues(body, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
 	var masks []settingValue
 	for _, v := range values {
-		if v.secret && quotedValue(v.raw) {
+		if v.unsure {
+			return nil, fmt.Errorf("%s does not read the same to the editor as to the hub — edit the file by hand", v.name)
+		}
+		if v.secret {
 			v.raw = maskedSecret
 			masks = append(masks, v)
 		}
 	}
-	return putValues(body, masks), nil
+	page := putValues(body, masks)
+	// What comes back is matched up with what is on disk by reading the page
+	// again, so a page that reads as something else is not offered.
+	again, err := settingValues(page, channelSettings, 0)
+	if err != nil {
+		return nil, err
+	}
+	return page, sameValues(values, again)
+}
+
+// sameValues checks that a page lists the values it was made from, in order.
+func sameValues(values, page []settingValue) error {
+	if !slices.EqualFunc(values, page, func(v, p settingValue) bool {
+		return v.name == p.name && v.parked == p.parked && (!v.secret || p.text == maskedValue)
+	}) {
+		return errors.New("a comment in this block reads differently once its values are hidden — edit the file by hand")
+	}
+	return nil
 }
 
 // settingValue is one value in a block's settings, as written.
 type settingValue struct {
 	start, end int
+	block      string // in a whole file
 	name       string // lower case, dotted where it is nested
 	raw        string
-	text       string // decoded, for a string
+	text       string // decoded
 	secret     bool
-	parked     bool // in a commented-out setting
+	unsure     bool // the parser reads something else here
+	parked     bool // in a comment
+	isNew      bool // see maskDiff
 	from, to   int  // the whole setting it is part of, or the whole comment
 }
 
 // settingValues lists the values in a block's settings, commented-out ones
 // included. The elements of a list each have an entry, all under the list's
-// name.
-func settingValues(body []byte) ([]settingValue, error) {
+// name. In a whole file, skip is 1: the first name there is the block's.
+//
+// Both the editor and the confirmation page hide what this calls a secret, so
+// what it finds is held to the parser: the values under a name have to be the
+// ones the parser reads there, or they are marked unsure.
+func settingValues(body []byte, fs fileSettings, skip int) ([]settingValue, error) {
 	var doc map[string]any
 	if _, err := toml.Decode(string(body), &doc); err != nil {
 		return nil, err
@@ -348,56 +407,208 @@ func settingValues(body []byte) ([]settingValue, error) {
 	if err != nil {
 		return nil, err
 	}
-	first, last := map[string]int{}, map[string]int{}
-	for _, t := range tokens {
-		if t.Path != nil {
-			if _, seen := first[t.Path[0]]; !seen {
-				first[t.Path[0]] = t.Start
-			}
-			last[t.Path[0]] = t.End
+	// found less read, by first name: nothing is left where the two agree.
+	differ := map[string]map[string]int{}
+	count := func(path []string, v any, n int) {
+		if differ[path[0]] == nil {
+			differ[path[0]] = map[string]int{}
+		}
+		key := fmt.Sprintf("%q %T %v", path, v, v)
+		if differ[path[0]][key] += n; differ[path[0]][key] == 0 {
+			delete(differ[path[0]], key)
 		}
 	}
-	var out []settingValue
-	for _, t := range tokens {
-		raw := string(body[t.Start:t.End])
-		if t.Comment {
-			// Only a comment with its line to itself is a setting commented out.
-			// One beside a setting is a note, whatever it says.
-			if t.Path != nil {
-				continue
-			}
-			at, values := parkedValues(raw)
-			for _, v := range values {
-				v.start, v.end, v.parked = v.start+t.Start+at, v.end+t.Start+at, true
-				v.from, v.to = t.Start, t.End
-				out = append(out, v)
-			}
+	eachValue(nil, doc, func(path []string, v any) { count(path, v, -1) })
+	first, last := map[string]int{}, map[string]int{}
+	decoded := make([]any, len(tokens))
+	for i, t := range tokens {
+		if t.Path == nil {
 			continue
 		}
-		v := settingValue{
-			start: t.Start, end: t.End, raw: raw,
-			name:   strings.ToLower(strings.Join(t.Path, ".")),
-			secret: slices.ContainsFunc(t.Path, secretish),
-			from:   first[t.Path[0]],
-			to:     last[t.Path[0]],
+		if _, seen := first[t.Path[0]]; !seen {
+			first[t.Path[0]] = t.Start
 		}
-		if _, err := toml.Decode("v = "+raw, &doc); err != nil {
-			return nil, err
+		last[t.Path[0]] = t.End
+		if !t.Comment {
+			var one map[string]any
+			if _, err := toml.Decode("v = "+string(body[t.Start:t.End]), &one); err != nil {
+				return nil, err
+			}
+			decoded[i] = one["v"]
+			count(t.Path, one["v"], 1)
 		}
-		v.text, _ = doc["v"].(string)
-		out = append(out, v)
 	}
+
+	var out []settingValue
+	list, end := "", 0 // see parkedValues; it reaches no further than the next line
+	for i, t := range tokens {
+		if strings.Trim(string(body[end:t.Start]), " \t\r") != "\n" {
+			list = ""
+		}
+		end = t.End
+		raw, path := string(body[t.Start:t.End]), t.Path
+		if path == nil {
+			path = t.Table
+		}
+		block, name := strings.Join(path[:min(skip, len(path))], ""), path[min(skip, len(path)):]
+		if !t.Comment {
+			out = append(out, settingValue{
+				start: t.Start, end: t.End, raw: raw,
+				block:  block,
+				name:   strings.ToLower(strings.Join(name, ".")),
+				text:   fmt.Sprint(decoded[i]),
+				secret: fs.hides(name, decoded[i]),
+				unsure: len(differ[path[0]]) > 0,
+				from:   first[path[0]],
+				to:     last[path[0]],
+			})
+			continue
+		}
+		var values []settingValue
+		from, to := t.Start, t.End
+		switch {
+		case t.Inside && fs.hides(name, nil):
+			values = quotedValues(raw, 0, strings.ToLower(strings.Join(name, ".")))
+			from, to = first[path[0]], last[path[0]]
+		case t.Path == nil:
+			values, list = parkedValues(raw, list, fs)
+		}
+		// Any other comment is a note, whatever it says.
+		for _, v := range values {
+			v.start, v.end, v.from, v.to = v.start+t.Start, v.end+t.Start, from, to
+			v.block, v.parked = block, true
+			if t.Path == nil && len(name) > 0 { // in a sub-table, whose name counts too
+				v.name = strings.ToLower(strings.Join(name, ".")) + "." + v.name
+				v.secret = v.secret || v.raw != "true" && v.raw != "false" && fs.hides(name, v.text)
+			}
+			out = append(out, v)
+		}
+	}
+	hideRepeats(out, out)
 	return out, nil
 }
 
-// parkedValues reads a comment as a commented-out setting, and returns none when
-// it is prose. The offset is where in the comment the setting starts.
-func parkedValues(comment string) (offset int, values []settingValue) {
-	text := strings.TrimLeft(comment, "# \t")
-	if text != "" {
-		values, _ = settingValues([]byte(text))
+// eachValue calls f with every value in a decoded file that holds no others,
+// and the names that lead to it.
+func eachValue(path []string, v any, f func(path []string, v any)) {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, e := range v {
+			eachValue(append(slices.Clone(path), k), e, f)
+		}
+	case []map[string]any:
+		for _, e := range v {
+			eachValue(path, e, f)
+		}
+	case []any:
+		for _, e := range v {
+			eachValue(path, e, f)
+		}
+	default:
+		f(path, v)
 	}
-	return len(comment) - len(text), values
+}
+
+// strayEntry is the name of an entry that is commented out with no list to say
+// what it is an entry of.
+const strayEntry = "a commented-out entry"
+
+var (
+	quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'[^']*'`)
+	// assigned is a comment up to its first `=` that is not in quotes. An
+	// apostrophe after a letter opens none: "# bob's password =".
+	assigned = regexp.MustCompile(`^(?:"[^"]*"|[\pL\pN_]'|'[^']*'|[^"'=#])*=`)
+)
+
+// parkedValues reads a comment on a line of its own as a commented-out setting,
+// or as one line of a list that was commented out over several. It returns none
+// when the comment is prose. list is the name of the list that the comment
+// above left open, if it did, and open is the same for the next.
+func parkedValues(comment, list string, fs fileSettings) (values []settingValue, open string) {
+	text := strings.TrimLeft(comment, "# \t")
+	if values, err := settingValues([]byte(text), fs, 0); err == nil {
+		for i := range values {
+			values[i].start += len(comment) - len(text)
+			values[i].end += len(comment) - len(text)
+		}
+		return values, ""
+	}
+	name := assigned.FindString(text)
+	text = text[len(name):]
+	rest, _, _ := strings.Cut(quotedText.ReplaceAllString(text, ""), "#")
+	entries := strings.Trim(rest, " \t,[]") == ""
+	if name == "" {
+		if !entries {
+			return nil, ""
+		}
+		if list = cmp.Or(list, strayEntry); fs.hides([]string{list}, nil) {
+			values = quotedValues(comment, 0, list)
+		}
+	} else {
+		// It starts like a setting and is not one, for a note after it or an
+		// escape TOML does not have. Whatever is quoted is hidden.
+		value := strings.TrimSpace(text)
+		if len(strings.Fields(strings.Trim(name, "="))) > 1 && (value == "" || !strings.Contains(`"'[{`, value[:1])) {
+			return nil, "" // "if x = 1 it's"
+		}
+		list = strings.ToLower(strings.Trim(name, " \t=\"'"))
+		if !entries || !strings.Contains(rest, "[") {
+			return quotedStretch(comment, len(comment)-len(text), list), ""
+		}
+		values = quotedValues(comment, len(comment)-len(text), list)
+	}
+	if !strings.Contains(rest, "]") {
+		open = list
+	}
+	return values, open
+}
+
+// quotedValues lists the quoted strings in a comment, from an offset on, as
+// credentials.
+func quotedValues(comment string, from int, name string) []settingValue {
+	var out []settingValue
+	for _, at := range quotedText.FindAllStringIndex(comment[from:], -1) {
+		if raw := comment[from+at[0] : from+at[1]]; len(raw) > 2 {
+			out = append(out, settingValue{start: from + at[0], end: from + at[1], name: name, raw: raw, text: raw[1 : len(raw)-1], secret: true})
+		}
+	}
+	return out
+}
+
+// quotedStretch makes one credential of all there is from the first quote to
+// the last, or to the end if one is not closed. Where the strings in between
+// begin and end is a guess, and it would be another one once they are masked.
+func quotedStretch(comment string, from int, name string) []settingValue {
+	const quotes = `"'`
+	start, end := strings.IndexAny(comment[from:], quotes), strings.LastIndexAny(comment, quotes)+1
+	if start < 0 {
+		return nil
+	}
+	start += from
+	if strings.Count(comment[start:], `"`)%2 != 0 || strings.Count(comment[start:], "'")%2 != 0 {
+		end = len(comment)
+	}
+	raw := comment[start:end]
+	if strings.Trim(raw, quotes) == "" {
+		return nil
+	}
+	return []settingValue{{start: start, end: end, name: name, raw: raw, text: strings.Trim(raw, quotes), secret: true}}
+}
+
+// hideRepeats hides a public value that repeats a hidden one from the same
+// block: some services take one token as both user name and password.
+func hideRepeats(values, hidden []settingValue) {
+	secrets := map[string]bool{}
+	for _, v := range hidden {
+		if v.secret {
+			secrets[v.block+"\x00"+v.text] = true
+		}
+	}
+	for i, v := range values {
+		if v.raw != "true" && v.raw != "false" && secrets[v.block+"\x00"+v.text] {
+			values[i].secret = true
+		}
+	}
 }
 
 // putValues writes each value's raw text at its place in body.
@@ -411,85 +622,103 @@ func putValues(body []byte, values []settingValue) []byte {
 	return append(out, body[last:]...)
 }
 
-// quotedValue reports whether a raw TOML value is a string in any of the four
-// spellings. Matching only `"` left `password = 'app-secret'` in the DOM, and
-// counted a `"""` multi-line secret as maskable when only its opening delimiter
-// was on the line being replaced.
-func quotedValue(raw string) bool {
-	return strings.HasPrefix(raw, `"`) || strings.HasPrefix(raw, `'`)
-}
-
-// lineMask decides what one value in a config line looks like on screen.
-type lineMask func(name, raw string) string
-
-// maskFor picks the mask a file's own text must pass through before a browser
-// sees it.
-//
-// It asks which file rather than taking an argument so that the strict mask is
-// what a caller gets by default: a preview added later for a file nobody
-// considered here is over-masked at worst, instead of shipping credentials to
-// the DOM because a parameter was forgotten.
-func (s *Server) maskFor(f *confedit.File) lineMask {
-	if f == s.Admin.Channels {
-		return maskChannelSetting
+// onScreen is what a confirmation shows in place of a credential, over as many
+// lines as it was written on, so that the lines of a diff keep their places.
+func (fs fileSettings) onScreen(v settingValue) string {
+	lines := strings.Count(v.raw, "\n")
+	// Anything short enough that a prefix would give most of it away is masked;
+	// a 16-byte key is a poor key, but it is still a live one.
+	// So is a stretch with quotes in it, which may start with a short one.
+	if fs.keyPrefix && lines == 0 && len(v.text) > keyPrefixLen*2 && !strings.ContainsAny(v.text, `"'`) {
+		return tomlString(prefixOf(v.text))
 	}
-	return maskCallerValue
-}
-
-// maskChannelSetting blanks the credentials in channels.toml. Everything else
-// in that file — servers, topics, from addresses — is what the operator opened
-// the page to read, so only a secretish name is touched.
-func maskChannelSetting(name, raw string) string {
-	if raw == "" || !secretish(name) {
-		return raw
+	mask := maskedValue
+	if v.isNew {
+		mask += newValue
 	}
-	return maskedValue
-}
-
-// maskCallerValue cuts a value in keys.toml down to what the caller list
-// already shows.
-//
-// The rule is inverted here because the file is nothing but credentials: mask
-// everything except the fields that demonstrably are not, and treat a value no
-// field name could be attached to as a credential as well. A hand-written
-// multi-line `key = [` array is exactly that case, and "I could not tell what
-// this line was" must never resolve to "so here is the key".
-func maskCallerValue(name, raw string) string {
-	switch name {
-	case "channels", "defaults":
-		return raw
-	}
-	if raw == "" {
-		return raw
-	}
-	// A prefix is what makes a diff checkable — it matches the line against the
-	// row that asked for the change, which is the whole point of confirming.
-	// Anything short enough that a prefix would give most of it away is blanked
-	// instead; a 16-byte key is a poor key, but it is still a live one.
-	if len(raw) > keyPrefixLen*2 {
-		return prefixOf(raw)
-	}
-	return maskedValue
+	return `"` + mask + strings.Repeat("\n"+mask, lines) + `"`
 }
 
 // maskDiff redacts a diff for display.
 //
-// Deliberately after Diff, never before it: masking the two files first would
-// make a changed password diff as no change at all, and the operator would be
-// told there was nothing to do while their edit sat unapplied. Diffing the real
-// bytes and masking only the rendering keeps the line counts honest.
-func maskDiff(d []confedit.DiffLine, mask lineMask) []confedit.DiffLine {
-	out := make([]confedit.DiffLine, len(d))
-	for i, l := range d {
-		text := tomledit.MaskStrings([]byte(l.Text), mask)
-		// MaskStrings leaves comments alone, and a setting that is commented out
-		// is in one.
-		if strings.HasPrefix(strings.TrimSpace(l.Text), "#") {
-			if masked, err := maskSecrets(text); err == nil {
-				text = masked
+// The diff is of the real bytes: masking the two files first would make a
+// changed password diff as no change at all, and the operator would be told
+// there was nothing to do while their edit sat unapplied. Its lines are then
+// swapped for the masked files' own.
+//
+// Lines that cannot be shown safely are hidden, not refused. An edit to one
+// block, a revoke or a delete above all, must not wait on how another is
+// written.
+func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []confedit.DiffLine {
+	had, errBefore := settingValues(before, fs, 1)
+	has, errAfter := settingValues(after, fs, 1)
+	// What one version hides stays hidden where the other only repeats it.
+	hideRepeats(has, had)
+	hideRepeats(had, has)
+	masked := func(src []byte, values []settingValue, err error) []string {
+		var masks []settingValue
+		hidden := map[int]bool{}
+		for _, v := range values {
+			if v.unsure {
+				for n := bytes.Count(src[:v.start], []byte("\n")); n <= bytes.Count(src[:v.end], []byte("\n")); n++ {
+					hidden[n] = true
+				}
+			}
+			if v.secret {
+				v.raw = fs.onScreen(v)
+				masks = append(masks, v)
 			}
 		}
-		out[i] = confedit.DiffLine{Op: l.Op, Text: string(text)}
+		lines := confedit.Lines(putValues(src, masks))
+		for n := range lines {
+			if hidden[n] || err != nil {
+				lines[n] = maskedValue
+			}
+		}
+		return lines
+	}
+	b, unmarked := masked(before, had, errBefore), masked(after, has, errAfter)
+
+	// A live value is new where there are more of it than before: a list with
+	// one entry made the same as another holds nothing that was not there. A
+	// commented-out one is new only if it was nowhere, live or not.
+	key := func(v settingValue) string { return fmt.Sprintf("%q", []string{v.block, v.name, v.text}) }
+	there, gained := map[string]bool{}, map[string]int{}
+	for _, v := range had {
+		there[key(v)] = true
+		if !v.parked {
+			gained[key(v)]--
+		}
+	}
+	for _, v := range has {
+		if !v.parked {
+			gained[key(v)]++
+		}
+	}
+	for i, v := range has {
+		has[i].isNew = v.parked && !there[key(v)] || !v.parked && gained[key(v)] > 0
+	}
+	a := masked(after, has, errAfter)
+
+	out := make([]confedit.DiffLine, len(d))
+	n := 0 // lines of after so far
+	for i, l := range d {
+		switch l.Op {
+		case confedit.Del:
+			l.Text, b = b[0], b[1:]
+		case confedit.Add:
+			l.Text = a[n]
+			n++
+		case confedit.Same:
+			l.Text = b[0]
+			// A line can be part of a credential in one file and not the other.
+			if unmarked[n] != l.Text {
+				l.Text = maskedValue
+			}
+			b = b[1:]
+			n++
+		}
+		out[i] = l
 	}
 	return out
 }
@@ -503,17 +732,20 @@ func maskDiff(d []confedit.DiffLine, mask lineMask) []confedit.DiffLine {
 // for would be gone. The alternative is to guess, and a wrong guess writes over
 // the only copy of the credential.
 func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
-	onDisk, err := settingValues(original)
+	onDisk, err := settingValues(original, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
-	shown, err := settingValues(page)
+	shown, err := settingValues(page, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
-	values, err := settingValues(submitted)
+	if err := sameValues(onDisk, shown); err != nil {
+		return nil, err
+	}
+	values, err := settingValues(submitted, channelSettings, 0)
 	if err != nil {
-		return nil, fmt.Errorf("your edit: %w", err)
+		return nil, fmt.Errorf("your edit: %v", err) // not %w: this text is the operator's own, see errText
 	}
 
 	// What each mask on the page stood for, in order, and what is left of them.
@@ -548,8 +780,13 @@ func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
 		}
 		// One value can only be the one meant. Several look alike on the page,
 		// so they are kept only where nothing around them has changed either.
+		// An entry of no known list could be one of any.
+		was, is := before[m.name], after[m.name]
+		if m.name == strayEntry {
+			was, is = pageMasks, masks
+		}
 		if len(after[m.name]) != len(have) ||
-			len(have) > 1 && !bytes.Equal(linesAround(page, before[m.name]), linesAround(submitted, after[m.name])) {
+			(len(have) > 1 || m.name == strayEntry) && !bytes.Equal(linesAround(page, was), linesAround(submitted, is)) {
 			return nil, fmt.Errorf("%s: it is not clear which hidden value each %s stands for — type them in full, or edit the file by hand",
 				m.name, maskedSecret)
 		}
@@ -567,7 +804,53 @@ func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
 			masks[i].raw = tomlString(v.text) // a comment is one line
 		}
 	}
-	return putValues(submitted, masks), nil
+	out := putValues(submitted, masks)
+	return out, checkKept(submitted, out, original)
+}
+
+// checkKept is a last look at a restored block, by the parser alone and not by
+// how the masks were matched up: a live setting submitted as a mask has to come
+// out as a value that was on disk under its name, and several in their order.
+// The name may be in a comment only if it was not live, for one uncommented.
+func checkKept(submitted, result, original []byte) error {
+	read := func(src string, into map[string][]string) error {
+		var doc map[string]any
+		_, err := toml.Decode(src, &doc)
+		eachValue(nil, doc, func(path []string, v any) {
+			name := strings.ToLower(strings.Join(path, "."))
+			into[name] = append(into[name], fmt.Sprintf("%T %v", v, v))
+		})
+		return err
+	}
+	sent, saved, live, parked := map[string][]string{}, map[string][]string{}, map[string][]string{}, map[string][]string{}
+	if err := errors.Join(read(string(submitted), sent), read(string(result), saved), read(string(original), live)); err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(original), "\n") {
+		if l = strings.TrimSpace(l); strings.HasPrefix(l, "#") {
+			_ = read(strings.TrimLeft(l, "# \t"), parked) // most are prose
+		}
+	}
+	for name, values := range sent {
+		onDisk := live[name]
+		if len(onDisk) == 0 {
+			onDisk = parked[name]
+		}
+		for i, v := range values {
+			if v != "string "+maskedValue {
+				continue
+			}
+			at := -1
+			if i < len(saved[name]) {
+				at = slices.Index(onDisk, saved[name][i])
+			}
+			if at < 0 {
+				return fmt.Errorf("%s would not keep the value on disk — type it in full, or edit the file by hand", name)
+			}
+			onDisk = onDisk[at+1:]
+		}
+	}
+	return nil
 }
 
 // blankOut returns body with nothing where each of these values is.
@@ -650,7 +933,17 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		status = http.StatusConflict
 		err = fmt.Errorf("%w — someone edited it over SSH, or another tab saved first. Reload and reapply your change", err)
 	}
-	s.renderAdmin(w, r, &adminView{Error: err.Error()}, status)
+	s.renderAdmin(w, r, &adminView{Error: errText(err)}, status)
+}
+
+// errText is an error as the page may show it. The parser quotes the text it
+// could not read, which here can be a credential that lost a quote.
+func errText(err error) string {
+	var pe toml.ParseError
+	if !errors.As(err, &pe) {
+		return err.Error()
+	}
+	return strings.ReplaceAll(err.Error(), pe.Error(), fmt.Sprintf("line %d cannot be read as TOML", pe.Position.Line))
 }
 
 func (s *Server) ok(w http.ResponseWriter, r *http.Request, notice string) {

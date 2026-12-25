@@ -768,10 +768,26 @@ Notes on how it treats your files, since they hold every credential you have:
 - **Credentials render masked** in the settings editor; leave the mask alone to
   keep the value on disk. That holds if you add a comment beside it, move the
   line or comment it out. A save is refused, with the setting or line named, if
-  a mask was altered or it is not clear which value it stands for. A setting
-  commented out on a line of its own is masked too; other comments are shown as
-  written, so keep credentials out of them. A new value you type comes back
-  once, in the confirmation form that applies it.
+  a mask was altered or it is not clear which value it stands for. A block whose
+  comments make that unclear from the start is not offered for editing.
+- **A value on disk reaches the browser only if its setting is known to be
+  public.** That goes by name, and is the same in the editor, in the confirmation
+  before a change and in errors: `host`, `topic` or `channels` is shown, and a
+  setting the dashboard does not know is masked like a password unless it is
+  just `true`, `false` or empty. A public value that repeats a masked one in the
+  same block is masked too. At most the first ten characters of a key are shown.
+  Three things to know:
+  - A credential inside a public setting, such as a password in `server` or
+    `args`, is not recognised.
+  - A setting or a list entry commented out on a line of its own is masked as if
+    it were live, and so is quoted text in a comment inside a masked list. If a
+    commented-out setting is not valid TOML, say for a note after its value,
+    the quoted text after its name is masked in most cases, whatever the
+    setting. Other comments are shown as written, and that includes one after a
+    live setting: in `password = "new" # was "old"`, `old` is shown. Do not keep
+    old credentials in comments.
+  - A new value you type comes back once, in the confirmation form that applies
+    it.
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the
   address that made it, and counted in `notify_admin_changes_total`.
 
