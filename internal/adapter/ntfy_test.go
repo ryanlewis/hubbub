@@ -31,6 +31,13 @@ func ntfyFor(t *testing.T, srvURL string) Adapter {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closing any httptest.Server also closes the idle connections of the default
+	// transport. A connection counts as idle a moment before a reply without a body is
+	// handed over, so with that transport a test that closes its server could turn the
+	// answer of another one, running beside it, into a broken connection.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(tr.CloseIdleConnections)
+	a.(*ntfyAdapter).client.Transport = tr
 	return a
 }
 
