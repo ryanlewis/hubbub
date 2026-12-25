@@ -602,30 +602,30 @@ answer, keep the `since` you had. Going by `ts` alone hands an item that settled
 late back on every poll until something newer comes in. Timestamps are published
 at millisecond precision and compared at that same precision, so the row you
 name is excluded, and whatever is logged after you asked gets a later time, so
-nothing falls between two polls. `truncated: true` means the limit cut *older*
-matching rows off the answer — raise `limit` and ask again before advancing your
-cursor, or those rows are gone for good. An item you have already seen reappears
-if its outcome settled since: it keeps its original `ts` and gains a
-`settledAt`, which is the only way a `failed` that arrived two hours late ever
-reaches a cursor that has long passed its `ts`.
+nothing falls between two polls. The exception is a rotation of the log: what
+was logged between your last poll and the rotation is in the rotated file only.
 
-**If the hub's clock is set back**, a poller has nothing to do but expect
-repeats. By up to a minute, the log stays at its last time until the clock has
-caught up. By more, the log follows the clock, and the service log says so once,
-with both times. What is logged from then on may have an earlier `ts` than your
-`since`, so it counts as changed on every poll until you hold a time later than
-any from before. Never move `since` back, and skip the items you already have:
-the same `requestId`, `channel` and `outcome`. A restart makes no difference to
-any of this.
+`truncated: true` means the limit cut *older* matching rows off the answer —
+raise `limit` and ask again before advancing your cursor, or those rows are gone
+for good. At `500`, advance all the same; what is lost then can include the late
+outcome of an old item. An item you have already seen reappears if its outcome
+settled since: it keeps its original `ts` and gains a `settledAt`, which is the
+only way a `failed` that arrived two hours late ever reaches a cursor that has
+long passed its `ts`.
 
-Meanwhile the repeats count towards `limit`: `truncated` can stay `true`, and
-what is cut is still the oldest `ts`. Without `since`, the items from before the
-step sort above the newer ones, so it is new items that `limit` cuts off first.
-This lasts until the clock has passed the times from before. To end it sooner,
-rotate the log and then start again without `since`. That has a price: what was
-logged up to the rotation, after the step as well, is then in the rotated file
-only and no longer in the answers. Start again without `since` too if the log
-happens to be rotated in the meantime.
+**If the hub's clock is set back** by up to a minute, the log stays at its last
+time until the clock has caught up. By more, the log follows the clock, and the
+service log says so once, with both times. What is logged from then on comes
+back on every poll, and counts towards `limit`, until you hold a time later than
+any from before. Leave `since` where it is until then, and skip what you already
+have: the same `requestId`, `channel` and `outcome`.
+
+The hub knows of the step only from the last 32 MB of the log. If the log is
+rotated before the clock has caught up, or the step lies further back than that,
+start again without `since`, or you are given nothing until the clock has passed
+yours. With a clock that had been far ahead, rotate the log and then do the
+same: it ends the repeats, but what was logged up to the rotation is then in the
+rotated file only.
 
 Unknown query parameters are rejected with `400`, for the same reason unknown
 body fields are: a misspelled `chanel=` that quietly returns everything is a

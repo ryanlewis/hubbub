@@ -47,10 +47,12 @@ type Record struct {
 type Logger struct {
 	mu sync.Mutex
 	f  file
-	// last is the newest time given to a line, and read whether anyone has looked
-	// at the file since. See stamp.
+	// last is the time of the newest line in the file, and read whether anyone has
+	// looked at the file since. See stamp.
 	last time.Time
 	read bool
+	// warned is whether the operator has been told that the clock is behind last.
+	warned bool
 }
 
 // file is the *os.File behind a Logger, as far as it is used. Tests put a disk that
@@ -77,9 +79,7 @@ func Open(path string) (*Logger, error) {
 	}
 	l := &Logger{f: f}
 	l.last = l.lastTime()
-	if now := time.Now().UTC(); l.follows(now) {
-		l.last, l.read = now, false
-	}
+	l.warnIfBehind(time.Now().UTC())
 	return l, nil
 }
 
@@ -115,7 +115,12 @@ func (l *Logger) Append(r Record) {
 	if l.midLine() {
 		line = append([]byte{'\n'}, line...)
 	}
-	if _, err := l.f.Write(line); err != nil {
+	n, err := l.f.Write(line)
+	// Only the newline may be missing from a line that can be read.
+	if n >= len(line)-1 {
+		l.wrote(r.Time)
+	}
+	if err != nil {
 		slog.Error("delivery log write failed", "err", err)
 		return
 	}
@@ -161,22 +166,30 @@ func (l *Logger) stamp(clock func() time.Time) time.Time {
 			now = clock().UTC()
 		}
 	}
-	if !l.follows(now) && now.Before(floor) {
-		now = floor
+	if l.last.Sub(now) <= maxHold && now.Before(floor) {
+		return floor
 	}
-	l.last, l.read = now, false
 	return now
 }
 
-// follows reports whether the clock was set back too far to hold the last time, and
-// tells the operator if so.
-func (l *Logger) follows(now time.Time) bool {
-	if l.last.Sub(now) <= maxHold {
-		return false
+// wrote notes the time of a line that is in the file. One that did not get there must
+// leave no trace: parseRecent sees a clock set back only between two lines of the file,
+// and a last time that no line has would make one step look like two smaller ones.
+// Caller holds l.mu.
+func (l *Logger) wrote(t time.Time) {
+	l.warnIfBehind(t)
+	l.last, l.read, l.warned = t, false, false
+}
+
+// warnIfBehind tells the operator, once, that the clock was set back too far to hold
+// the last time.
+func (l *Logger) warnIfBehind(now time.Time) {
+	if l.warned || l.last.Sub(now) <= maxHold {
+		return
 	}
+	l.warned = true
 	slog.Warn("clock set back, delivery log follows it: pollers of /v1/recent get items again until the clock has passed the last time; to end that, rotate the log and have them start again without since",
 		"last", l.last, "now", now)
-	return true
 }
 
 // midLine reports whether the file ends part-way through a line, as after a write

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -211,8 +212,8 @@ func TestAClockSetBack(t *testing.T) {
 		{"just past the limit", []time.Duration{time.Minute + 1}, []bool{false}},
 		{"an hour", []time.Duration{time.Hour}, []bool{false}},
 		{"ten years", []time.Duration{10 * 365 * 24 * time.Hour}, []bool{false}},
-		{"small steps that add up", []time.Duration{25 * time.Second, 25 * time.Second, 25 * time.Second, 25 * time.Second},
-			[]bool{true, true, false, true}},
+		{"small steps that add up, twice", slices.Repeat([]time.Duration{25 * time.Second}, 6),
+			[]bool{true, true, false, true, true, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -267,6 +268,7 @@ func TestAClockSetBackDuringTheWait(t *testing.T) {
 					}
 					return time.Now().Add(-step)
 				})
+				l.wrote(got)
 				if took := time.Since(start); took != time.Millisecond {
 					t.Errorf("waited %v, want a millisecond", took)
 				}
@@ -413,6 +415,59 @@ func TestAPollerIsToldOfWhatIsLoggedAfterTheClockWentBack(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Only a line that is in the file moves the last time. One that is not would hide the
+// step from whoever reads the file, or half of it.
+func TestAFailedWriteDoesNotHideTheStep(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		keep           int
+		rows, warnings int
+	}{
+		{"nothing written", 0, 2, 0},
+		{"cut short", -2, 2, 0},
+		{"all but the newline", -1, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				warned := captureLog(t)
+				l, disk := openBadDisk(t, filepath.Join(t.TempDir(), "delivery.log"))
+				l.last = time.Now().UTC().Add(65 * time.Second)
+				l.Append(Record{Time: l.last, Kind: "request", RequestID: "r_before", Channels: map[string]string{"ntfy": "ok"}})
+				var p poller
+				p.poll(t, l)
+				for range 3 {
+					disk.keep = &tc.keep
+					l.Append(unstamped("r_failed", "ok"))
+				}
+				// The clock is now less than a minute behind.
+				time.Sleep(10 * time.Second)
+				l.Append(unstamped("r_after", "ok"))
+				p.poll(t, l)
+				p.toldAll(t, l, tc.rows)
+				if n := strings.Count(warned.String(), "clock set back"); n != tc.warnings {
+					t.Errorf("%d warnings, want %d:\n%s", n, tc.warnings, warned)
+				}
+			})
+		})
+	}
+}
+
+// Nor does opening the log.
+func TestOpenDoesNotHideTheStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		captureLog(t)
+		l := openTestLog(t)
+		l.Append(Record{Time: time.Now().Add(65 * time.Second), Kind: "request", RequestID: "r_before", Channels: map[string]string{"ntfy": "ok"}})
+		var p poller
+		p.poll(t, l)
+		l = reopened(t, l)
+		time.Sleep(10 * time.Second)
+		l.Append(unstamped("r_after", "ok"))
+		p.poll(t, l)
+		p.toldAll(t, l, 2)
+	})
 }
 
 // Every kind of line that can change a delivery does so after the clock went back too,

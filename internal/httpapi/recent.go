@@ -116,8 +116,8 @@ func (s *Server) handleRecent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, recentResponse{Items: items, Count: len(items), Truncated: page.Truncated})
 }
 
-// formatSettled renders the settle time, empty where nothing settled the row
-// after it was accepted. Empty rather than a repeat of `ts`, so "this outcome
+// formatSettled renders the settle time, empty where the send response already had
+// the final outcome. Empty rather than a repeat of `ts`, so "this outcome
 // was decided later" stays distinguishable from "this was already final".
 func formatSettled(t time.Time) string {
 	if t.IsZero() {
