@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"os"
@@ -61,6 +62,8 @@ type worker struct {
 	hold     map[string]hold    // what each tried message is waiting for
 	park     hold               // what the whole channel is waiting for
 	limited  bool               // the last answer was a rate limit; see next
+	accepted int                // how many messages the server has taken
+	changed  bool               // the settings changed since the send began
 	restored bool               // park has been read back from the spool
 	missing  bool               // the spool directory is gone, and that is logged
 	disowned bool               // the messages are someone else's now; see disown
@@ -73,7 +76,10 @@ type verdict struct {
 	metric          string
 }
 
-type adapterHolder struct{ a adapter.Adapter }
+type adapterHolder struct {
+	a        adapter.Adapter
+	settings [sha256.Size]byte
+}
 
 func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Options, reg *Registry, log *dlog.Logger, m *metrics.Metrics) *worker {
 	ctx, cancel := context.WithCancel(parent)
@@ -94,12 +100,19 @@ func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Option
 		stuck:     make(map[string]verdict),
 		hold:      make(map[string]hold),
 	}
-	w.adapter.Store(&adapterHolder{a: ch.Adapter})
+	w.adapter.Store(&adapterHolder{ch.Adapter, ch.Settings})
 	return w
 }
 
-func (w *worker) setAdapter(a adapter.Adapter) {
-	w.adapter.Store(&adapterHolder{a: a})
+// configure takes a reloaded channel. A park is about the server and the account
+// that were refused, so it ends if the channel's own settings have changed.
+func (w *worker) configure(ch ChannelRuntime) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ch.Settings != w.adapter.Load().settings {
+		w.park, w.limited, w.changed = hold{}, false, true
+	}
+	w.adapter.Store(&adapterHolder{ch.Adapter, ch.Settings})
 }
 
 // stop signals the worker to exit once the send it is on, if any, has finished.
@@ -285,8 +298,16 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	w.missing = false
 	w.pruneHoldLocked(names)
 	if !w.restored {
-		w.restoreParkLocked(names)
+		// The first send must not go out ahead of a park found further on. A file
+		// that won't read may hold one, so look again until all of them do.
 		w.restored = true
+		for _, name := range names {
+			if it, err := w.sp.load(name); err == nil {
+				w.holdLocked(name, it)
+			} else if !errors.Is(err, errCorrupt) {
+				w.restored = false
+			}
+		}
 	}
 	wait := idleWait
 	now := time.Now()
@@ -314,15 +335,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 			slog.Error("spool item unreadable; leaving queued", "channel", w.channelID, "file", name, "err", err)
 			continue
 		}
-		// w.hold wins: the rewrite that persisted a backoff may have failed, and
-		// the clock may have been set back since. The dates on disk are for what
-		// an earlier run left, and only if it was tried. A message that never was
-		// has nothing to wait for, whatever the clock said when it came in.
-		h, held := w.hold[name]
-		if !held && it.Attempts > 0 {
-			h = newHold(it.NotBefore, it.AttemptedAt)
-			w.hold[name] = h
-		}
+		h := w.holdLocked(name, it)
 		left := h.left(now)
 		// A park holds back sends, not the expiry that process() applies.
 		if now.Sub(it.EnqueuedAt) <= w.opts.TTL {
@@ -350,20 +363,32 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	return pick, pickIt, 0
 }
 
-// restoreParkLocked reads back the park that an earlier run stored with the
-// messages that were refused. The one that lasts longest counts. Caller holds w.mu.
-func (w *worker) restoreParkLocked(names []string) {
-	now := time.Now()
-	for _, name := range names {
-		it, err := w.sp.load(name)
-		if err != nil || it.ParkedUntil.IsZero() {
-			continue // the scan that follows deals with what won't load
-		}
+// holdLocked is what a message waits for. w.hold wins: the rewrite that persisted
+// a backoff may have failed, and the clock may have been set back since. The dates
+// on disk are for what an earlier run left, and only if it was tried. A message
+// that never was has nothing to wait for, whatever the clock said when it came in.
+//
+// It also takes up the park stored with the message. The one that lasts longest
+// counts, up to the TTL, which can have been lowered since. Caller holds w.mu.
+func (w *worker) holdLocked(name string, it *Item) hold {
+	h, held := w.hold[name]
+	if held || it.Attempts == 0 {
+		return h
+	}
+	h = newHold(it.NotBefore, it.AttemptedAt)
+	if !it.ParkedUntil.IsZero() {
 		w.limited = true
-		if h := newHold(it.ParkedUntil, it.AttemptedAt); h.left(now) > w.park.left(now) {
-			w.park = h
+		now := time.Now()
+		p := newHold(it.ParkedUntil, it.AttemptedAt)
+		if limit := now.Add(w.opts.TTL); p.until.After(limit) {
+			p.until = limit
+		}
+		if p.left(now) > w.park.left(now) {
+			w.park = p
 		}
 	}
+	w.hold[name] = h
+	return h
 }
 
 // hold is a wait, over when it has been measured out or when the clock passes its
@@ -378,6 +403,9 @@ type hold struct {
 	until time.Time // measured
 	clock time.Time // the date
 	set   time.Time // when the wait began, by the clock of that time
+	// refused is w.accepted plus one, as it was when a rate limit last refused
+	// the message. 0 if none has.
+	refused int
 }
 
 // newHold is a hold until notBefore, given what the clock said when that was set.
@@ -457,13 +485,17 @@ func (w *worker) process(name string, it *Item) {
 		return
 	}
 	w.mu.Lock()
-	w.limited = false // until the answer says otherwise
+	w.limited, w.changed = false, false // until the answer says otherwise
+	a := w.adapter.Load().a
 	w.mu.Unlock()
 	attemptCtx, cancel := context.WithTimeout(w.sendCtx, w.opts.AttemptTimeout)
-	err := w.adapter.Load().a.Send(attemptCtx, it.Notification)
+	err := a.Send(attemptCtx, it.Notification)
 	cancel()
 
 	if err == nil {
+		w.mu.Lock()
+		w.accepted++
+		w.mu.Unlock()
 		w.finishItem(name, it, Outcome{Channel: w.channelID, Status: "ok", OK: true}, "ok")
 		return
 	}
@@ -494,9 +526,9 @@ func (w *worker) process(name string, it *Item) {
 		// is enough) would otherwise re-fire at DrainPace against the server
 		// that just throttled us.
 		//
-		// The limit is on the channel, not on this message, so everything waits:
-		// any other send would only press on it. No longer than the TTL, or a
-		// server could stop the channel for good.
+		// The limit is as a rule on the channel, not on this message, so
+		// everything waits: any other send would only press on it. No longer than
+		// the TTL, or a server could stop the channel for good.
 		it.Attempts++
 		now := time.Now()
 		it.NotBefore = se.NotBefore
@@ -508,7 +540,7 @@ func (w *worker) process(name string, it *Item) {
 			it.ParkedUntil = limit
 		}
 		w.reschedule(name, it)
-		slog.Warn("rate limited; channel parked", "channel", w.channelID, "until", it.ParkedUntil, "reason", se.Reason)
+		slog.Warn("rate limited", "channel", w.channelID, "channelParked", !it.ParkedUntil.IsZero(), "until", it.NotBefore, "reason", se.Reason)
 		w.metrics.Delivery(w.channelID, "rate_limited")
 
 	default: // retryable
@@ -521,7 +553,8 @@ func (w *worker) process(name string, it *Item) {
 }
 
 // reschedule caps an item's new not-before at its TTL deadline, records it in
-// memory and persists it, along with the park if the item carries one.
+// memory and persists it, along with the park the item carries, unless the limit
+// turns out not to be the channel's.
 //
 // The cap keeps the flat TTL enforceable. next() skips any item whose
 // not-before is still in the future, before process() ever reaches the TTL
@@ -540,10 +573,21 @@ func (w *worker) reschedule(name string, it *Item) {
 	}
 	it.AttemptedAt = time.Now()
 	w.mu.Lock()
-	w.hold[name] = newHold(it.NotBefore, it.AttemptedAt)
+	h := newHold(it.NotBefore, it.AttemptedAt)
+	h.refused = w.hold[name].refused
 	if !it.ParkedUntil.IsZero() {
-		w.park, w.limited = newHold(it.ParkedUntil, it.AttemptedAt), true
+		if w.changed || h.refused > 0 && w.accepted >= h.refused {
+			// The answer came from settings no longer in use, or the server has
+			// taken another message since it last refused this one. Then it is this
+			// one it objects to, and a park each time would let a single message
+			// hold up the rest until they expire.
+			it.ParkedUntil = time.Time{}
+		} else {
+			w.park, w.limited = newHold(it.ParkedUntil, it.AttemptedAt), true
+		}
+		h.refused = w.accepted + 1
 	}
+	w.hold[name] = h
 	w.mu.Unlock()
 	switch err := w.sp.rewrite(name, it); {
 	case os.IsNotExist(err):

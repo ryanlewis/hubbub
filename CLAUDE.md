@@ -110,7 +110,9 @@ spec follows.
 - A rate limit sets `worker.park`, a hold on every send of the channel but not on
   expiry. It is stored with the refused message (`Item.ParkedUntil`), so it is
   forgotten after a restart if that message is gone. A plain backoff holds its own
-  message only.
+  message only, and so does a rate limit on a message refused before, if the server
+  has accepted another since. A reload that changes the channel's own settings
+  (`ChannelRuntime.Settings`, a digest) ends the park; any other reload must not.
 - `enqueue` writes first and evicts second, so a failed write drops nothing.
   One alert evicts at most `evictPerAlert`, since its caller is waiting.
 - Retry classification lives in the adapter, not the worker: adapters return

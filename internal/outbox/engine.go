@@ -6,6 +6,7 @@ package outbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -43,6 +44,9 @@ type ChannelRuntime struct {
 	ID      string
 	Enabled bool
 	Adapter adapter.Adapter
+	// Settings differs when the channel's own settings do. A reload rebuilds
+	// every adapter, so a new Adapter says nothing.
+	Settings [sha256.Size]byte
 }
 
 type Options struct {
@@ -153,7 +157,7 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 			continue
 		}
 		if w, ok := e.workers[id]; ok {
-			w.setAdapter(ch.Adapter)
+			w.configure(ch)
 			continue
 		}
 		if _, err := e.startWorkerLocked(ch); err != nil {

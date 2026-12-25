@@ -119,7 +119,7 @@ func run(configPath string) error {
 	syncWorkers := func(chs *config.ChannelSet) error {
 		var rts []outbox.ChannelRuntime
 		for _, ch := range chs.All() {
-			rts = append(rts, outbox.ChannelRuntime{ID: ch.ID, Enabled: ch.Enabled, Adapter: ch.Adapter})
+			rts = append(rts, outbox.ChannelRuntime{ID: ch.ID, Enabled: ch.Enabled, Adapter: ch.Adapter, Settings: ch.Settings})
 		}
 		return engine.SetChannels(rts)
 	}

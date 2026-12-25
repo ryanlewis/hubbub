@@ -15,6 +15,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -299,9 +300,30 @@ func (a *smtpAdapter) clientTLS() *tls.Config {
 // matters because the two want different waits: the generic retry backoff tops
 // out at five minutes, which against a send quota is just a busier way to keep
 // being refused.
+//
+// Each has to name a limit on sending. The worker parks the whole channel for one,
+// and "try again later" or "quota" is also what a greylisting server, a local fault
+// or a full mailbox says. An ordinary retry is the cheaper mistake.
 var throttleHints = []string{
-	"too many", "rate limit", "ratelimit", "throttl",
-	"quota", "try again later", "slow down", "sending limit",
+	"too many messages", "too many emails", "too much mail", "too many login",
+	"too many sign-in", "rate limit", "ratelimit", "throttl", "slow down",
+	"sending limit", "sending rate", "sending quota", "message quota",
+	"unusual rate",
+}
+
+// throttled reports whether a 4xx reply is about how much is being sent. The
+// enhanced status code (RFC 3463) goes before the words: 4.2.x is the recipient's
+// mailbox and 4.3.x the server's own trouble, whatever limit they mention, and
+// 4.7.28 is a flood of mail.
+func throttled(msg string) bool {
+	switch {
+	case strings.HasPrefix(msg, "4.2."), strings.HasPrefix(msg, "4.3."):
+		return false
+	case strings.HasPrefix(msg, "4.7.28 "):
+		return true
+	}
+	msg = strings.ToLower(msg)
+	return slices.ContainsFunc(throttleHints, func(hint string) bool { return strings.Contains(msg, hint) })
 }
 
 // classify maps a failed SMTP step onto the worker's three retry kinds.
@@ -319,14 +341,11 @@ func (a *smtpAdapter) classify(ctx context.Context, stage string, err error) err
 
 	var reply *textproto.Error
 	if errors.As(err, &reply) {
-		text := strings.ToLower(reply.Msg)
 		switch {
 		case reply.Code >= 400 && reply.Code < 500:
-			for _, hint := range throttleHints {
-				if strings.Contains(text, hint) {
-					return RateLimited(time.Now().Add(a.cooldown),
-						"smtp: %s: %d %s (holding %s)", stage, reply.Code, reply.Msg, a.cooldown)
-				}
+			if throttled(reply.Msg) {
+				return RateLimited(time.Now().Add(a.cooldown),
+					"smtp: %s: %d %s (holding %s)", stage, reply.Code, reply.Msg, a.cooldown)
 			}
 			return Retryable("smtp: %s: %d %s", stage, reply.Code, reply.Msg)
 		case reply.Code >= 500:

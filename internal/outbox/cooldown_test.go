@@ -2,10 +2,12 @@ package outbox
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -385,4 +387,132 @@ func TestParkIsPerChannel(t *testing.T) {
 	if o := waitOutcome(t, dir, "r_2"); o != "ok" {
 		t.Errorf("r_2 settled as %q", o)
 	}
+}
+
+// A server that takes other messages is not refusing the channel. One message it
+// never takes must not cost the backlog a park between every two sends.
+func TestOneRefusedMessageDoesNotHoldUpTheBacklog(t *testing.T) {
+	dir := t.TempDir()
+	opts := testOpts(dir)
+	opts.TTL = 6 * time.Hour
+	fa := refusing(15*time.Minute, "r_00")
+	w, _ := newTestWorker(t, dir, fa, opts) // worker NOT running
+	want := map[string]string{"r_00": "dropped: expired"}
+	for i := range 61 {
+		id := fmt.Sprintf("r_%02d", i)
+		enqueueAll(t, w, id)
+		if i > 0 {
+			want[id] = "ok"
+		}
+	}
+	for range 25 {
+		workOff(w)
+		pass(t, w, 15*time.Minute)
+	}
+	got := map[string]string{}
+	for _, e := range readLog(t, dir) {
+		got[e.RequestID] = e.Outcome
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("settled as %v, want all but r_00 delivered", got)
+	}
+}
+
+// The exception is for the message that was refused before. If the limit is real
+// after all, the next one shows it.
+func TestRealLimitStillParksAfterOneMessageWasHeld(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_1", "r_3")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1", "r_2", "r_3", "r_4")
+	for range 3 {
+		workOff(w)
+		pass(t, w, 10*time.Minute)
+	}
+	fa.calls = fa.calls[:min(5, len(fa.calls))]
+	wantCalls(t, fa, "r_1", "r_1", "r_2", "r_1", "r_3")
+	wantOutcomes(t, dir, "r_4")
+}
+
+func TestNewSettingsEndThePark(t *testing.T) {
+	old := ChannelRuntime{ID: "ch", Enabled: true, Settings: [32]byte{1}}
+	changed := ChannelRuntime{ID: "ch", Enabled: true, Settings: [32]byte{2}}
+	parked := func(t *testing.T, ch ChannelRuntime) (*worker, *fakeAdapter) {
+		dir := t.TempDir()
+		fa := refusing(10*time.Minute, "r_1")
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+		old.Adapter, ch.Adapter = fa, fa
+		w.configure(old)
+		enqueueAll(t, w, "r_1", "r_2")
+		workOff(w)
+		w.configure(ch)
+		workOff(w)
+		return w, fa
+	}
+	t.Run("changed", func(t *testing.T) {
+		_, fa := parked(t, changed)
+		wantCalls(t, fa, "r_1", "r_2")
+	})
+	t.Run("the same", func(t *testing.T) {
+		w, fa := parked(t, old)
+		wantCalls(t, fa, "r_1")
+		wantParkedFor(t, w, 10*time.Minute)
+	})
+	t.Run("changed during the send", func(t *testing.T) {
+		dir := t.TempDir()
+		var w *worker
+		fa := &fakeAdapter{}
+		w, _ = newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+		old.Adapter, changed.Adapter = fa, fa
+		w.configure(old)
+		fa.fn = func(n notify.Notification) error {
+			if n.RequestID != "r_1" {
+				return nil
+			}
+			w.configure(changed)
+			return adapter.RateLimited(time.Now().Add(10*time.Minute), "429")
+		}
+		enqueueAll(t, w, "r_1", "r_2")
+		workOff(w)
+		wantCalls(t, fa, "r_1", "r_2")
+	})
+}
+
+// A spool file that won't read says nothing about a park. It must neither hide one
+// nor hold up the channel.
+func TestParkIsFoundOnceItsFileReads(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dir := t.TempDir()
+	fa := refusing(10*time.Minute, "r_2")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_2")
+	workOff(w)
+	file := filepath.Join(w.sp.dir, requestFile(t, w.sp, "r_2"))
+	if err := os.Chmod(file, 0); err != nil {
+		t.Fatal(err)
+	}
+	fa = &fakeAdapter{}
+	w = restarted(t, w, fa)
+	enqueueAll(t, w, "r_3")
+	workOff(w)
+	wantCalls(t, fa, "r_3")
+	if err := os.Chmod(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enqueueAll(t, w, "r_4")
+	workOff(w)
+	wantCalls(t, fa, "r_3")
+	wantParkedFor(t, w, 10*time.Minute)
+}
+
+func TestRestoredParkIsCutToALoweredTTL(t *testing.T) {
+	dir := t.TempDir()
+	fa := refusing(50*time.Minute, "r_1")
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	enqueueAll(t, w, "r_1")
+	workOff(w)
+	w.opts.TTL = 20 * time.Minute
+	wantParkedFor(t, restarted(t, w, fa), 20*time.Minute)
 }
