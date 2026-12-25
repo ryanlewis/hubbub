@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,11 +177,18 @@ func stage(path string, data []byte) (string, error) {
 // commit renames a staged file over the real one and flushes the directory
 // entry that now points at it — the second half of the durability the two syncs
 // exist for.
+//
+// Past the rename the edit is on disk. Reporting an error now would tell the
+// operator nothing had changed, and would skip telling the config store what was
+// written, so a directory sync that fails is logged, not returned.
 func commit(tmp, path string) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	return syncDir(filepath.Dir(path))
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		slog.Error("config dir sync failed", "file", path, "err", err)
+	}
+	return nil
 }
 
 func syncDir(dir string) error {
@@ -189,12 +197,7 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	// Directory fsync is not supported everywhere; the data sync above is the
-	// part that matters most, so a platform that refuses this is not fatal.
-	if err := d.Sync(); err != nil && !errors.Is(err, os.ErrInvalid) {
-		return err
-	}
-	return nil
+	return d.Sync()
 }
 
 // SweepTemps removes leftover temp files from a write this package did not

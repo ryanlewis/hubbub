@@ -116,6 +116,10 @@ type adminView struct {
 	Types      []string
 	KeysETag   string
 	ChansETag  string
+	// Set when the file is blank and the hub is not using it, which an empty
+	// list would otherwise pass off as nothing being configured.
+	KeysBlank  error
+	ChansBlank error
 	Notice     string
 	Error      string
 	NewKey     *newKeyView
@@ -222,6 +226,7 @@ func (s *Server) fillAdminState(v *adminView) error {
 		return fmt.Errorf("reading channels: %w", err)
 	}
 	v.ChansETag = chETag
+	v.ChansBlank = s.refuseBlank(s.Admin.Channels, chSrc)
 
 	live := s.Store.Channels()
 	for _, id := range tomledit.IDs(chSrc) {
@@ -249,6 +254,7 @@ func (s *Server) fillAdminState(v *adminView) error {
 		return fmt.Errorf("reading keys: %w", err)
 	}
 	v.KeysETag = keyETag
+	v.KeysBlank = s.refuseBlank(s.Admin.Keys, keySrc)
 
 	ring, err := config.ParseKeys(keySrc, s.Admin.Keys.Path)
 	if err != nil {

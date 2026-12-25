@@ -319,3 +319,26 @@ func TestDiffHandlesEmptyAndCRLF(t *testing.T) {
 		t.Error("a line-ending-only difference was reported as a change")
 	}
 }
+
+// Past the rename the edit is on disk. Reporting it as failed tells the operator
+// nothing changed, and skips the reload that a blank result depends on.
+func TestFailedDirectorySyncIsNotAFailedEdit(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newFile(t, "a = 1\n")
+	dir := filepath.Dir(f.Path)
+	// Writable but not readable: the rename works, opening it to sync does not.
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+
+	out, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil })
+	if err != nil {
+		t.Fatalf("Apply = %v for an edit that is on disk", err)
+	}
+	if got, _ := os.ReadFile(f.Path); string(got) != string(out) || string(got) != "a = 2\n" {
+		t.Errorf("on disk %q, returned %q", got, out)
+	}
+}

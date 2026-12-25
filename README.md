@@ -139,10 +139,12 @@ credentials.
 
 A hand edit is live within about four seconds: the files are read every two, and
 a change loads once two reads in a row agree, so a file caught half-written is
-left alone. A dashboard save is live at once. A blank file counts as broken, not
-as "remove everything". To remove every caller or channel by hand, leave a
-comment in the file. The exception is a restart, which has no previous
-configuration to keep: a blank `keys.toml` then refuses every caller.
+left alone. A dashboard save is live at once.
+
+A blank file counts as broken, not as "remove everything", and the dashboard
+will not edit one until you restore it. To remove every caller or channel by
+hand, leave a comment in the file. A restart is the exception, because it has no
+previous configuration to keep: a blank `keys.toml` then refuses every caller.
 
 Messages queued for a channel you remove are dropped, with a log line. While no
 channel is configured at all they are kept instead: they go out if their channel

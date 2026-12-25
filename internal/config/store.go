@@ -56,8 +56,10 @@ type watchedFile struct {
 	// time this file was read. Content rather than a "just saved" flag: a hand
 	// edit can land between the save and the read, and a flag would wave that
 	// through unsettled. A set, because two saves can report in either order.
-	mu    sync.Mutex
-	saved map[string]struct{}
+	// loading is that set while a check works through it.
+	mu      sync.Mutex
+	saved   map[string]struct{}
+	loading map[string]struct{}
 }
 
 func NewStore(cfg *Config) (*Store, error) {
@@ -82,6 +84,23 @@ func NewStore(cfg *Config) (*Store, error) {
 
 func (s *Store) Keyring() *Keyring     { return s.keys.Load() }
 func (s *Store) Channels() *ChannelSet { return s.channels.Load() }
+
+// RefusesKeys reports whether src, the keys file as it is on disk, is a blank
+// one the store will not load over the callers it is serving. Editing it would
+// not be refused the same way: the result has content, and replaces everyone
+// the blank file is missing.
+//
+// Safe from any goroutine. The blank a dashboard delete leaves behind is not
+// refused, including in the moment before the watcher has loaded it. That is
+// why the live set is read second: a load finishing in between has updated it.
+func (s *Store) RefusesKeys(src []byte) bool {
+	return isBlank(src) && !s.keysFile.isSaved(src) && len(s.Keyring().Callers()) > 0
+}
+
+// RefusesChannels is RefusesKeys for the channels file.
+func (s *Store) RefusesChannels(src []byte) bool {
+	return isBlank(src) && !s.channelsFile.isSaved(src) && len(s.Channels().IDs()) > 0
+}
 
 func (s *Store) loadKeys(src []byte) error {
 	ring, err := ParseKeys(src, s.keysFile.path)
@@ -193,6 +212,7 @@ func (f *watchedFile) check(polling bool) {
 	// Taken before the read. The other way round, a save landing between the two
 	// would be compared with the file it had just replaced, and forgotten.
 	saved := f.takeSaved()
+	defer f.doneLoading()
 	if !polling && len(saved) == 0 {
 		return
 	}
@@ -228,7 +248,7 @@ func (f *watchedFile) check(polling bool) {
 		// Settling cannot help a file left blank for good, which is what a full
 		// disk does, and a blank file parses. Nothing on disk tells that from an
 		// operator removing every entry, so the operator has to leave a comment.
-		if len(bytes.TrimSpace(src)) == 0 {
+		if isBlank(src) {
 			f.reportFailure("blank", f.what+" file is blank; keeping previous set, will retry",
 				fmt.Errorf("%s: no content (to remove every entry on purpose, leave a comment in the file)", f.path))
 			return
@@ -266,10 +286,28 @@ func (f *watchedFile) addSaved(hash string) {
 func (f *watchedFile) takeSaved() map[string]struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	saved := f.saved
-	f.saved = nil
-	return saved
+	f.loading, f.saved = f.saved, nil
+	return f.loading
 }
+
+func (f *watchedFile) doneLoading() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loading = nil
+}
+
+func (f *watchedFile) isSaved(src []byte) bool {
+	hash := hashOf(src)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, waiting := f.saved[hash]
+	_, loading := f.loading[hash]
+	return waiting || loading
+}
+
+// isBlank is the test for a file with nothing in it at all. Comments count as
+// something: an emptied or truncated file does not have any.
+func isBlank(src []byte) bool { return len(bytes.TrimSpace(src)) == 0 }
 
 // readHashed reads a config file and hashes what it read.
 //
