@@ -1,5 +1,5 @@
 // Package httpapi carries the caller-facing JSON API (public port) and the
-// ops surface (ops port): auth, the global rate cap, ingest validation, and
+// ops surface (ops port): auth, ingest validation, the global rate cap, and
 // the wait-window response contract over the outbox.
 package httpapi
 
@@ -25,13 +25,14 @@ const (
 	// maxBodyBytes rejects before buffering. It has to clear notify.MaxHTMLLen
 	// with room for JSON escaping, or the field-level cap would be unreachable
 	// and an over-length html body would surface as "unexpected EOF" instead of
-	// the error naming the field. Only reached by an authenticated caller that
-	// is under the rate cap — both run first.
+	// the error naming the field. Only an authenticated caller gets this far,
+	// but one over the rate cap does too: this limit, not the cap, is what
+	// bounds the work a rejected request costs.
 	maxBodyBytes = 2 * notify.MaxHTMLLen
 	// maxClaimedIPBytes bounds the untrusted X-Forwarded-For copied into the
-	// delivery log. The auth-failure line is written before the rate cap
-	// applies, so an unauthenticated caller would otherwise choose the size of
-	// every log line it provokes and fill the disk the spool lives on.
+	// delivery log. The auth-failure line is written with no rate cap in front of
+	// it, so an unauthenticated caller would otherwise choose the size of every
+	// log line it provokes and fill the disk the spool lives on.
 	maxClaimedIPBytes = 256
 	Version           = "0.1.0"
 )
@@ -166,24 +167,7 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Global rate cap: after auth, before enqueue. Capped requests are
-	// logged — they're the runaway evidence.
-	if allowed, retryAfter := s.Rate.Allow(time.Now()); !allowed {
-		// Rounded up, never to nearest: with 1.4s left on the window, a
-		// "Retry-After: 1" sends a compliant script straight into another 429,
-		// and anything under half a second would round to an immediate retry.
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(retryAfter.Seconds()))))
-		s.Metrics.Request("rate_capped")
-		s.Log.Append(dlog.Record{
-			Kind:     "request",
-			CallerID: caller.ID,
-			Result:   "rate_capped",
-		})
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"result": "rate_capped"})
-		return
-	}
-
-	// 3. Parse + validate, strictly: unknown fields tell a caller its schema
+	// 2. Parse + validate, strictly: unknown fields tell a caller its schema
 	// is stale rather than silently dropping data.
 	req, err := decodeNotify(w, r)
 	if err != nil {
@@ -198,7 +182,7 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Channel selection: the key's permission list is the delivery set;
+	// 3. Channel selection: the key's permission list is the delivery set;
 	// an explicit channels list narrows, never widens — naming a channel the
 	// key lacks is a 403, not a silent intersection.
 	targets := caller.Channels
@@ -245,6 +229,26 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if err := n.Validate(); err != nil {
 		s.Metrics.Request("rejected")
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// 4. Global rate cap: after everything that can answer 4xx, before enqueue.
+	// Every key shares it, so counting rejections would let one script with a
+	// malformed body turn away everyone else's alerts. Once per request, however
+	// many channels it goes to. Capped requests are logged — they're the runaway
+	// evidence.
+	if allowed, retryAfter := s.Rate.Allow(time.Now()); !allowed {
+		// Rounded up, never to nearest: with 1.4s left on the window, a
+		// "Retry-After: 1" sends a compliant script straight into another 429,
+		// and anything under half a second would round to an immediate retry.
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(retryAfter.Seconds()))))
+		s.Metrics.Request("rate_capped")
+		s.Log.Append(dlog.Record{
+			Kind:     "request",
+			CallerID: caller.ID,
+			Result:   "rate_capped",
+		})
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"result": "rate_capped"})
 		return
 	}
 

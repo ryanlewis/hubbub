@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -296,6 +298,144 @@ func TestRateCap(t *testing.T) {
 	}
 	if body["result"] != "rate_capped" {
 		t.Errorf("result = %v", body["result"])
+	}
+}
+
+// capServer has two keys, one of which may not send at all, and counts what
+// reaches the upstream.
+func capServer(t *testing.T, limit int) (s *Server, dir string, delivered *atomic.Int32) {
+	t.Helper()
+	delivered = new(atomic.Int32)
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { delivered.Add(1) }))
+	t.Cleanup(up.Close)
+	dir = t.TempDir()
+	ntfy := "type = \"ntfy\"\nserver = \"" + up.URL + "\"\ntopic = \"tst\"\n"
+	s = newTestServerWithKeys(t, dir, up.URL, "[ntfy]\n"+ntfy+"[second]\n"+ntfy,
+		"[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\", \"second\"]\n"+
+			"[reader]\nkey = \""+readerKey+"\"\nchannels = []\nrecent = true\n")
+	s.Rate = NewRateLimiter(limit, time.Hour)
+	return s, dir, delivered
+}
+
+const goodBody = `{"title":"a","message":"b","channels":["ntfy"]}`
+
+// Every key shares the cap, so one caller's malformed requests must leave it for
+// the others. They keep their own answer once it is spent, too.
+func TestOnlyAValidRequestCountsAgainstTheRateCap(t *testing.T) {
+	const limit = 3
+	s, dir, delivered := capServer(t, limit)
+	mux := s.PublicMux()
+	invalid := []struct {
+		name, key, body string
+		want            int
+	}{
+		{"empty body", devKey, ``, 400},
+		{"not JSON", devKey, `{"title":`, 400},
+		{"unknown field", devKey, `{"title":"a","message":"b","nope":1}`, 400},
+		{"trailing data", devKey, goodBody + `}`, 400},
+		{"over the body limit", devKey, `{"html":"` + strings.Repeat("a", maxBodyBytes) + `"}`, 400},
+		{"unknown priority", devKey, `{"title":"a","message":"b","priority":"loud"}`, 400},
+		{"channels of the wrong type", devKey, `{"title":"a","message":"b","channels":"ntfy"}`, 400},
+		{"no channels", devKey, `{"title":"a","message":"b","channels":[]}`, 400},
+		{"null channels", devKey, `{"title":"a","message":"b","channels":null}`, 400},
+		{"a channel not permitted", devKey, `{"title":"a","message":"b","channels":["ntfy","other"]}`, 403},
+		{"a key with no channels", readerKey, `{"title":"a","message":"b"}`, 400},
+		{"no title or message", devKey, `{}`, 400},
+		{"nothing left once sanitised", devKey, `{"title":"\u0007","message":"\u0007"}`, 400},
+		{"title too long", devKey, `{"title":"` + strings.Repeat("a", 300) + `","message":"b"}`, 400},
+		{"unknown key", "nh_unknown_key_0123456789", goodBody, 401},
+	}
+	sendInvalid := func(when string) {
+		t.Helper()
+		for _, tc := range invalid {
+			if rec, _ := post(t, mux, "/v1/notify", tc.key, tc.body); rec.Code != tc.want || rec.Header().Get("Retry-After") != "" {
+				t.Errorf("%s, %s: %d %s, want %d", when, tc.name, rec.Code, rec.Body, tc.want)
+			}
+		}
+	}
+
+	sendInvalid("before")
+	// One request to two channels is one request.
+	bodies := []string{`{"title":"a","message":"b"}`, goodBody, goodBody}
+	for i, body := range bodies {
+		if rec, _ := post(t, mux, "/v1/notify", devKey, body); rec.Code != http.StatusOK {
+			t.Errorf("valid request %d of %d: %d %s", i+1, limit, rec.Code, rec.Body)
+		}
+	}
+	if rec, _ := post(t, mux, "/v1/notify", devKey, goodBody); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("one over the cap: %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	sendInvalid("after")
+
+	if n := delivered.Load(); n != limit+1 {
+		t.Errorf("%d deliveries, want %d", n, limit+1)
+	}
+	got := s.Metrics.Render()
+	for _, want := range []string{
+		`notify_requests_total{outcome="delivered"} 3`,
+		`notify_requests_total{outcome="forbidden"} 2`,
+		`notify_requests_total{outcome="rate_capped"} 1`,
+		`notify_requests_total{outcome="rejected"} 26`,
+		"notify_auth_failures_total 2",
+	} {
+		if !strings.Contains(got, want+"\n") {
+			t.Errorf("metrics lack %s:\n%s", want, got)
+		}
+	}
+	// A rejection writes no line of its own; the caller has the answer.
+	kinds := map[string]int{}
+	for _, l := range readLog(t, filepath.Join(dir, "keys.toml")) {
+		kind, _ := l["kind"].(string)
+		result, _ := l["result"].(string)
+		kinds[kind+" "+result]++
+	}
+	if want := map[string]int{"request delivered": 3, "request rate_capped": 1, "auth_fail ": 2}; !maps.Equal(kinds, want) {
+		t.Errorf("logged %v, want %v", kinds, want)
+	}
+}
+
+// The cap holds for requests that arrive together, and one over it leaves
+// nothing behind to deliver later.
+func TestTheRateCapHoldsForConcurrentRequests(t *testing.T) {
+	const limit, senders = 5, 40
+	s, dir, delivered := capServer(t, limit)
+	mux := s.PublicMux()
+	codes := make([][2]int, senders)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() {
+			for j, body := range []string{`{"nope":1}`, goodBody} {
+				req := httptest.NewRequest(http.MethodPost, "/v1/notify", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+devKey)
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				codes[i][j] = rec.Code
+			}
+		})
+	}
+	wg.Wait()
+	count := map[int]int{}
+	for _, pair := range codes {
+		if pair[0] != http.StatusBadRequest {
+			t.Errorf("an invalid request got %d", pair[0])
+		}
+		count[pair[1]]++
+	}
+	if accepted := count[http.StatusOK] + count[http.StatusAccepted]; accepted != limit || count[http.StatusTooManyRequests] != senders-limit {
+		t.Errorf("answers %v, want %d accepted and the rest 429", count, limit)
+	}
+	pending := func() []string {
+		files, err := filepath.Glob(filepath.Join(dir, "spool", "*", "*.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(pending()) > 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if files := pending(); len(files) > 0 || delivered.Load() != limit {
+		t.Errorf("%d deliveries, want %d; still spooled: %v", delivered.Load(), limit, files)
 	}
 }
 
