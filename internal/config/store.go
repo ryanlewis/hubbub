@@ -110,6 +110,7 @@ func (s *Store) loadKeys(src []byte) error {
 		return err
 	}
 	s.keys.Store(ring)
+	ring.warnInert(s.keysFile.path)
 	return nil
 }
 
