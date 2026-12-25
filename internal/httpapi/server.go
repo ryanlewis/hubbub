@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -493,6 +494,9 @@ func decodeNotify(w http.ResponseWriter, r *http.Request) (*notifyRequest, error
 		if errors.As(err, &maxErr) {
 			return nil, fmt.Errorf("request body exceeds %d bytes", maxBodyBytes)
 		}
+		if cut := incomplete(err); cut != nil {
+			return nil, cut
+		}
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
 	// A second decode is the trailing-data check, not dec.More(): More reports
@@ -500,9 +504,23 @@ func decodeNotify(w http.ResponseWriter, r *http.Request) (*notifyRequest, error
 	// one — `{"title":"a","message":"b"}}` sails through it. Anything but EOF here
 	// means the caller sent something it did not mean to.
 	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		if cut := incomplete(err); cut != nil {
+			return nil, cut
+		}
 		return nil, fmt.Errorf("invalid request: trailing data after JSON object")
 	}
 	return &req, nil
+}
+
+// incomplete is what to tell a caller whose body stopped coming, or nil if err is
+// something else. The error itself is about the connection, which is of no use to a
+// caller behind a proxy, and names both its ends.
+func incomplete(err error) error {
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return errors.New("the request body did not arrive complete")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
