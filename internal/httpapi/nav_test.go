@@ -5,6 +5,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ryanlewis/hubbub/internal/adminauth"
 )
 
 // The browser surfaces are three separate pages, and the thing that makes them
@@ -128,6 +131,44 @@ func TestNavOffersAdminOnlyToAnAdmin(t *testing.T) {
 		if !strings.Contains(adminGet(t, s, path, adminEmail).Body.String(), adminLinkHTML) {
 			t.Errorf("GET %s does not offer the dashboard to the operator", path)
 		}
+	}
+}
+
+// hungProvider answers when the caller gives up, and says yes if it does not for two
+// seconds: an identity service that hangs.
+type hungProvider struct{ goneClient }
+
+func (*hungProvider) Identify(r *http.Request) (adminauth.Identity, bool) {
+	select {
+	case <-r.Context().Done():
+		return adminauth.Identity{}, false
+	case <-time.After(2 * time.Second):
+		return adminauth.Identity{Email: adminEmail}, true
+	}
+}
+
+// Everyone gets the public pages, so nobody waits there for an answer that only decides
+// on a link. The dashboard itself does wait, as before.
+func TestNavDoesNotWaitForAHungProvider(t *testing.T) {
+	s, _, _ := adminServer(t)
+	guard, err := adminauth.NewGuard(&hungProvider{}, []string{adminEmail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Admin.Guard = guard
+
+	for _, path := range []string{"/", "/index.html", "/docs"} {
+		start := time.Now()
+		rec := fetch(t, s, path, nil)
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("GET %s took %v", path, took)
+		}
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), adminLinkHTML) {
+			t.Errorf("GET %s = %d, want the page without a link to the dashboard", path, rec.Code)
+		}
+	}
+	if rec := fetch(t, s, "/admin", nil); rec.Code != http.StatusOK {
+		t.Errorf("GET /admin = %d, want the operator let in once there is an answer", rec.Code)
 	}
 }
 

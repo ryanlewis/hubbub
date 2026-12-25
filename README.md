@@ -820,7 +820,8 @@ allowed_emails = ["you@github"]
 is decided per visitor: it appears for an address on `allowed_emails`, on a page
 opened where the dashboard answers, and for nobody else. The first two pages are
 readable by anyone who can reach the hub, so a link everyone can see would be a
-dead end for them and a signpost for everyone else.
+dead end for them and a signpost for everyone else. They do not wait for it: if
+who you are takes longer than 0.1 seconds to find out, the link is left out.
 
 Notes on how it treats your files, since they hold every credential you have:
 

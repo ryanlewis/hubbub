@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -98,18 +100,27 @@ func (fs fileSettings) hides(name []string, v any) bool {
 	})
 }
 
+// navIdentityTimeout is how long a public page waits to learn whether its visitor is an
+// operator. A provider answers from memory in well under a millisecond. One that hangs
+// must not hold up every reader of a page that needs it for a link; the operator can
+// still type the address, and /admin itself waits for as long as the provider does.
+const navIdentityTimeout = 100 * time.Millisecond
+
 // adminLink reports whether the dashboard belongs in this visitor's navigation.
 //
 // Deliberately the same question the guard would answer on /admin itself, asked
 // early: a link that leads to a login redirect or a 403 is worse than no link,
 // and on a hub reachable from the internet the bar would otherwise announce a
 // dashboard to every anonymous reader. Safe on a nil *Admin, because the pages
-// that call it are served whether or not one is configured.
+// that call it are served whether or not one is configured. No answer in time counts
+// as no.
 func (s *Server) adminLink(r *http.Request) bool {
 	if s.Admin == nil {
 		return false
 	}
-	_, err := s.Admin.Guard.Identity(r)
+	ctx, cancel := context.WithTimeout(r.Context(), navIdentityTimeout)
+	defer cancel()
+	_, err := s.Admin.Guard.Identity(r.WithContext(ctx))
 	return err == nil
 }
 
