@@ -883,8 +883,9 @@ func TestVerifySetting(t *testing.T) {
 		ok        bool
 	}{
 		{"the named setting changed", "[a]\nx = 9\ns = \"t\"\n\n[a2]\ny = 2\n", true},
-		{"the named setting removed", "[a]\ns = \"t\"\n\n[a2]\ny = 2\n", true},
-		{"nothing changed", src, true},
+		{"the named setting removed", "[a]\ns = \"t\"\n\n[a2]\ny = 2\n", false},
+		{"the named setting changed to something else", "[a]\nx = 8\ns = \"t\"\n\n[a2]\ny = 2\n", false},
+		{"nothing changed", src, false},
 		{"another setting changed", "[a]\nx = 9\ns = \"u\"\n\n[a2]\ny = 2\n", false},
 		{"another setting removed", "[a]\nx = 9\n\n[a2]\ny = 2\n", false},
 		{"another setting added", "[a]\nx = 9\ns = \"t\"\nz = 1\n\n[a2]\ny = 2\n", false},
@@ -893,7 +894,7 @@ func TestVerifySetting(t *testing.T) {
 		{"the table removed", "[a2]\ny = 2\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := VerifySetting([]byte(src), []byte(tc.out), "a", "x")
+			err := VerifySetting([]byte(src), []byte(tc.out), "a", "x", "9")
 			if tc.ok && err != nil {
 				t.Errorf("a one-setting edit was refused: %v", err)
 			}
@@ -904,8 +905,12 @@ func TestVerifySetting(t *testing.T) {
 	}
 
 	// An absent setting is inserted, which is the same promise.
-	if err := VerifySetting([]byte("[a]\n"), []byte("[a]\nx = 1\n"), "a", "x"); err != nil {
+	if err := VerifySetting([]byte("[a]\n"), []byte("[a]\nx = 1\n"), "a", "x", "1"); err != nil {
 		t.Errorf("inserting the named setting was refused: %v", err)
+	}
+	// So is setting it to what it already holds.
+	if err := VerifySetting([]byte(src), []byte(src), "a", "x", "1"); err != nil {
+		t.Errorf("an edit with nothing to change was refused: %v", err)
 	}
 }
 
@@ -923,7 +928,7 @@ func TestUnchangedValuesCompareEqual(t *testing.T) {
 		if err := VerifyNeighbours(src, src, "b"); err != nil {
 			t.Errorf("x = %s in another table: %v", value, err)
 		}
-		if err := VerifySetting(src, src, "a", "y"); err != nil {
+		if err := VerifySetting(src, src, "a", "y", "1"); err != nil {
 			t.Errorf("x = %s in the same table: %v", value, err)
 		}
 	}

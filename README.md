@@ -753,6 +753,9 @@ Notes on how it treats your files, since they hold every credential you have:
 - **It cannot write a file hubbub then fails to load.** Candidates are checked
   by the real loader before anything lands; a rejected edit shows the loader's
   own error and leaves the file alone.
+- **A one-click edit changes one setting.** Enable, disable, grants, rotate and
+  revoke are refused, with the file left alone, if anything but the setting they
+  name would change. The page then says to edit the file by hand.
 - **A concurrent hand-edit wins.** Each page carries a content hash; if the
   file moved underneath you the save is a `409` and your change is not applied.
 - **Destructive and freeform edits show a diff first.** Nothing structural can

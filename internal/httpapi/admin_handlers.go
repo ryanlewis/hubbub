@@ -192,11 +192,12 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		out, err := tomledit.SetKeyInBlock(src, id, "enabled", fmt.Sprintf("%t", enable))
+		value := fmt.Sprintf("%t", enable)
+		out, err := tomledit.SetKeyInBlock(src, id, "enabled", value)
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifySetting(src, out, id, "enabled")
+		return out, tomledit.VerifySetting(src, out, id, "enabled", value)
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -432,11 +433,12 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		out, err := tomledit.SetKeyInBlock(src, id, "channels", tomlStringArray(granted))
+		value := tomlStringArray(granted)
+		out, err := tomledit.SetKeyInBlock(src, id, "channels", value)
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifySetting(src, out, id, "channels")
+		return out, tomledit.VerifySetting(src, out, id, "channels", value)
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -470,11 +472,12 @@ func (s *Server) handleCallerRotate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return nil, fmt.Errorf("no caller called %q", id)
 		}
-		out, err := tomledit.SetKeyInBlock(src, id, "key", tomlStringArray(append(slices.Clone(c.Keys), key)))
+		value := tomlStringArray(append(slices.Clone(c.Keys), key))
+		out, err := tomledit.SetKeyInBlock(src, id, "key", value)
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifySetting(src, out, id, "key")
+		return out, tomledit.VerifySetting(src, out, id, "key", value)
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -522,11 +525,12 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 		if len(remaining) == 0 {
 			return nil, fmt.Errorf("that is the only key %q has; delete the caller instead, or rotate first", id)
 		}
-		out, err := tomledit.SetKeyInBlock(src, id, "key", tomlStringArray(remaining))
+		value := tomlStringArray(remaining)
+		out, err := tomledit.SetKeyInBlock(src, id, "key", value)
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifySetting(src, out, id, "key")
+		return out, tomledit.VerifySetting(src, out, id, "key", value)
 	}
 
 	if s.preview(w, r, s.Admin.Keys, etag, edit, confirmView{

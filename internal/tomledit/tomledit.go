@@ -766,10 +766,11 @@ func VerifyNeighbours(before, after []byte, id string) error {
 	return err
 }
 
-// VerifySetting checks that an edit changed one setting of one table and
-// nothing else in the file. It is VerifyNeighbours for the edits that name a
-// single setting, where a change to anything else is never what was asked for.
-func VerifySetting(before, after []byte, id, key string) error {
+// VerifySetting checks that an edit gave one setting of one table the value it
+// was meant to, as TOML text, and changed nothing else in the file. It is
+// VerifyNeighbours for the edits that name a single setting, where a change to
+// anything else is never what was asked for.
+func VerifySetting(before, after []byte, id, key, value string) error {
 	b, a, err := verifyNeighbours(before, after, id)
 	if err == nil {
 		bt, _ := b[id].(map[string]any)
@@ -778,6 +779,10 @@ func VerifySetting(before, after []byte, id, key string) error {
 			err = fmt.Errorf("editing %q would remove it", id)
 		} else {
 			err = onlyDiffers(bt, at, key, "setting")
+		}
+		var want map[string]any
+		if _, bad := toml.Decode("v = "+value, &want); err == nil && (bad != nil || !equalAny(at[key], want["v"])) {
+			err = fmt.Errorf("editing %q would leave it without its new value", key)
 		}
 	}
 	if err != nil {

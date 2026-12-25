@@ -1,6 +1,7 @@
 package tomledit
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 
@@ -22,12 +23,17 @@ var fuzzTokens = []string{
 func FuzzEditorAgreesWithParser(f *testing.F) {
 	for _, seed := range [][]string{
 		{"a = ", "[", `"""`, "x", `"""`, `"`, ",", `"""`, "\n", "]", "\n", "enabled = ", "x", "\n", `"""`, "]", "\n"},
-		{"a = ", ", ", "\n", "[x]\n", ", ", "\n", "enabled = ", "1", "\n", "[y]\n", "b = ", "nan"},
+		{"a = ", "[", "'''", "x", "'''", "'", ",", "'''", "\n", "]", "\n", "enabled = ", "x", "\n", "'''", "]", "\n"},
 		{"a = ", `"""`, `\`, `"`, `\`, "\n", "#", `"""`, "#", `"""`, "\n", "enabled = ", "1"},
+		{"nan", ".", "a = ", "nan", "\n", "nan", "=", "nan", "\n"},
 	} {
 		var picks []byte
 		for _, tok := range seed {
-			picks = append(picks, byte(slices.Index(fuzzTokens, tok)))
+			i := slices.Index(fuzzTokens, tok)
+			if i < 0 {
+				f.Fatalf("seed uses %q, which is not a token", tok)
+			}
+			picks = append(picks, byte(i))
 		}
 		f.Add(picks)
 	}
@@ -41,6 +47,11 @@ func FuzzEditorAgreesWithParser(f *testing.F) {
 		if _, err := toml.Decode(string(src), &file); err != nil {
 			return
 		}
+		for _, l := range scan(src) {
+			if l.structural && l.kind == kindOther && bytes.HasPrefix(bytes.TrimLeft(src[l.start:l.end], " \t"), []byte("[")) {
+				return // a header the editor does not read, like ["x".y] or [""]
+			}
+		}
 		for _, id := range IDs(src) {
 			body, err := Body(src, id)
 			if err != nil {
@@ -51,6 +62,10 @@ func FuzzEditorAgreesWithParser(f *testing.F) {
 				var one map[string]any
 				if _, err := toml.Decode(string(span), &one); err != nil {
 					t.Fatalf("span %q of %q does not parse: %v\n%q", span, k.Name, err, src)
+				}
+				_, isTable := file[id][k.Name].(map[string]any)
+				if _, inline := one[k.Name].(map[string]any); isTable && !inline {
+					return // `a.b = 1` then `a = 2`: not legal, but this parser drops the second
 				}
 				if len(one) != 1 || !equalAny(one[k.Name], file[id][k.Name]) {
 					t.Fatalf("span %q is not the whole of %q\n%q", span, k.Name, src)
@@ -65,10 +80,7 @@ func FuzzEditorAgreesWithParser(f *testing.F) {
 			if _, err := toml.Decode(string(out), &after); err != nil {
 				continue // `"enabled"` or `enabled.x` was there already; the save is refused
 			}
-			if after[id]["enabled"] != true {
-				t.Fatalf("enabled was not set\n%q\n%q", src, out)
-			}
-			if err := VerifySetting(src, out, id, "enabled"); err != nil {
+			if err := VerifySetting(src, out, id, "enabled", "true"); err != nil {
 				t.Fatalf("%v\n%q\n%q", err, src, out)
 			}
 		}

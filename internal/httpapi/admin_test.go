@@ -1336,27 +1336,42 @@ func TestOneClickEditsChangeOnlyTheirSetting(t *testing.T) {
 	}
 }
 
-// The editor does not read a header whose first part is quoted, so it takes the
-// default called `channels` for the grant list. The parser knows better, and the
-// operator has to hear that this edit is one to make by hand.
+// The editor does not read a header whose first part is quoted, so it takes a
+// caller's defaults for the caller's own settings. The parser knows better, and
+// the operator has to hear that this edit is one to make by hand.
 func TestOneClickEditThatWouldChangeMoreIsRefused(t *testing.T) {
-	s, keysPath, _ := adminServer(t)
-	const before = "[dev]\nkey = \"nh_test_key_0123456789\"\nChannels = []\n[\"dev\".defaults]\nchannels = \"t\"\n"
-	if err := os.WriteFile(keysPath, []byte(before), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	k, _ := etags(t, s)
-	rec := adminPost(t, s, "/admin/callers/dev/grants", adminEmail, url.Values{"etag": {k}, "channel": {"ntfy"}})
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", rec.Code)
-	}
-	if page := html.UnescapeString(rec.Body.String()); !strings.Contains(page, "edit the file by hand") {
-		t.Errorf("the refusal does not say what to do instead: %s", page)
-	}
-	if got := read(t, keysPath); got != before {
-		t.Errorf("a refused edit was written:\n%s", got)
-	}
-	if log := readLog(t, keysPath); len(log) != 0 {
-		t.Errorf("a refused edit was logged as done: %v", log)
+	const old, cur = "nh_oldkey_aaaa_0123456789", "nh_newkey_zzzz_0123456789"
+	for _, tc := range []struct {
+		action, src string
+		form        url.Values
+	}{
+		{"grants", "[dev]\nkey = \"" + old + "\"\nChannels = []\n[\"dev\".defaults]\nchannels = \"q\"\n",
+			url.Values{"channel": {"ntfy"}}},
+		{"rotate", "[dev]\nKey = [\"" + old + "\", \"" + cur + "\"]\nchannels = []\n[\"dev\".defaults]\nkey = \"q\"\n",
+			url.Values{}},
+		{"revoke", "[dev]\nKey = [\"" + old + "\", \"" + cur + "\"]\nchannels = []\n[\"dev\".defaults]\nkey = \"q\"\n",
+			url.Values{"prefix": {prefixOf(old)}, "confirm": {"1"}}},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			s, keysPath, _ := adminServer(t)
+			if err := os.WriteFile(keysPath, []byte(tc.src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			k, _ := etags(t, s)
+			tc.form.Set("etag", k)
+			rec := adminPost(t, s, "/admin/callers/dev/"+tc.action, adminEmail, tc.form)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			if page := html.UnescapeString(rec.Body.String()); !strings.Contains(page, "edit the file by hand") {
+				t.Errorf("the refusal does not say what to do instead: %s", page)
+			}
+			if got := read(t, keysPath); got != tc.src {
+				t.Errorf("a refused edit was written:\n%s", got)
+			}
+			if log := readLog(t, keysPath); len(log) != 0 {
+				t.Errorf("a refused edit was logged as done: %v", log)
+			}
+		})
 	}
 }
