@@ -65,8 +65,9 @@ type Engine struct {
 
 	mu       sync.Mutex
 	workers  map[string]*worker
-	retiring map[string]*worker        // stopped by SetChannels, send still finishing
-	wanted   map[string]ChannelRuntime // every configured channel, enabled or not
+	retiring map[string]*worker           // stopped by SetChannels, send still finishing
+	wanted   map[string]ChannelRuntime    // every configured channel, enabled or not
+	settings map[string][sha256.Size]byte // what each worker last ran with
 
 	// baseCtx is every worker's parent, so stopAll reaches one that Enqueue
 	// starts after Shutdown as well as those already running.
@@ -87,6 +88,7 @@ func NewEngine(ctx context.Context, opts Options, reg *Registry, log *dlog.Logge
 		workers:  make(map[string]*worker),
 		retiring: make(map[string]*worker),
 		wanted:   make(map[string]ChannelRuntime),
+		settings: make(map[string][sha256.Size]byte),
 		baseCtx:  ctx,
 		stopAll:  stopAll,
 		drained:  make(chan struct{}),
@@ -158,6 +160,7 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 		}
 		if w, ok := e.workers[id]; ok {
 			w.configure(ch)
+			e.settings[id] = ch.Settings
 			continue
 		}
 		if _, err := e.startWorkerLocked(ch); err != nil {
@@ -198,7 +201,20 @@ func (e *Engine) startWorkerLocked(ch ChannelRuntime) (*worker, error) {
 	}
 	w := newWorker(e.baseCtx, ch, sp, e.opts, e.reg, e.log, e.metrics)
 	e.workers[ch.ID] = w
-	if old := e.retiring[ch.ID]; old != nil {
+	old := e.retiring[ch.ID]
+	if last, ran := e.settings[ch.ID]; ran && last != ch.Settings {
+		// Changed while the channel was disabled. If the last worker is still
+		// sending it has to know, or it stores what the old server answers.
+		owner := w
+		if old != nil {
+			owner = old
+		}
+		owner.mu.Lock()
+		owner.forgetLimitsLocked()
+		owner.mu.Unlock()
+	}
+	e.settings[ch.ID] = ch.Settings
+	if old != nil {
 		old.disown()
 	}
 	go w.run()

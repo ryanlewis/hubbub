@@ -104,15 +104,38 @@ func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Option
 	return w
 }
 
-// configure takes a reloaded channel. A park is about the server and the account
-// that were refused, so it ends if the channel's own settings have changed.
+// configure takes a reloaded channel.
 func (w *worker) configure(ch ChannelRuntime) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if ch.Settings != w.adapter.Load().settings {
-		w.park, w.limited, w.changed = hold{}, false, true
+		w.forgetLimitsLocked()
 	}
 	w.adapter.Store(&adapterHolder{ch.Adapter, ch.Settings})
+}
+
+// forgetLimitsLocked is for when the channel's own settings have changed. A rate
+// limit is about the server and the account that were refused, so it lets go of
+// all it held, on disk too, or the next worker would take it up again. The message
+// being sent is left to reschedule. Caller holds w.mu.
+func (w *worker) forgetLimitsLocked() {
+	w.park, w.limited, w.changed = hold{}, false, true
+	names, err := w.sp.list()
+	if err != nil {
+		return // next logs it
+	}
+	for _, name := range names {
+		it, err := w.sp.load(name)
+		if err != nil || it.ParkedUntil.IsZero() || name == w.inFlight {
+			continue
+		}
+		it.NotBefore, it.ParkedUntil = it.AttemptedAt, time.Time{}
+		w.hold[name] = hold{} // stands even if the file can't be changed
+		if err := w.sp.rewrite(name, it); err != nil {
+			slog.Error("spool rewrite failed; a restart brings the rate limit back",
+				"channel", w.channelID, "file", name, "err", err)
+		}
+	}
 }
 
 // stop signals the worker to exit once the send it is on, if any, has finished.
@@ -573,14 +596,17 @@ func (w *worker) reschedule(name string, it *Item) {
 	}
 	it.AttemptedAt = time.Now()
 	w.mu.Lock()
+	if w.changed && !it.ParkedUntil.IsZero() {
+		// The limit was met with settings no longer in use.
+		it.NotBefore, it.ParkedUntil = it.AttemptedAt, time.Time{}
+	}
 	h := newHold(it.NotBefore, it.AttemptedAt)
 	h.refused = w.hold[name].refused
 	if !it.ParkedUntil.IsZero() {
-		if w.changed || h.refused > 0 && w.accepted >= h.refused {
-			// The answer came from settings no longer in use, or the server has
-			// taken another message since it last refused this one. Then it is this
-			// one it objects to, and a park each time would let a single message
-			// hold up the rest until they expire.
+		if h.refused > 0 && w.accepted >= h.refused {
+			// The server has taken another message since it last refused this one.
+			// Then it is this one it objects to, and a park each time would let a
+			// single message hold up the rest until they expire.
 			it.ParkedUntil = time.Time{}
 		} else {
 			w.park, w.limited = newHold(it.ParkedUntil, it.AttemptedAt), true

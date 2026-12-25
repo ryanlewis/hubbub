@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ryanlewis/hubbub/internal/config"
+	"github.com/ryanlewis/hubbub/internal/outbox"
 )
 
 // A stopping hub stays up for as long as its last send takes. Until it is gone
@@ -119,5 +123,26 @@ channels_file = %q
 	}
 	if n := sends.Load(); n != 1 {
 		t.Errorf("%d sends reached the channel, want only the one under way", n)
+	}
+}
+
+// Without its settings the outbox could not tell a fixed channel from any other
+// reload, and would go on waiting for the old one.
+func TestOutboxGetsTheWholeChannel(t *testing.T) {
+	chs, err := config.ParseChannels([]byte("[on]\ntype = \"exec\"\ncommand = \"/bin/true\"\n[off]\ntype = \"exec\"\nenabled = false\n"), "channels.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]outbox.ChannelRuntime{}
+	for _, rt := range runtimes(chs) {
+		got[rt.ID] = rt
+	}
+	on, _ := chs.Get("on")
+	want := map[string]outbox.ChannelRuntime{
+		"on":  {ID: "on", Enabled: true, Adapter: on.Adapter, Settings: on.Settings},
+		"off": {ID: "off"},
+	}
+	if on.Adapter == nil || on.Settings == [32]byte{} || !maps.Equal(got, want) {
+		t.Errorf("the outbox gets %+v, want %+v", got, want)
 	}
 }

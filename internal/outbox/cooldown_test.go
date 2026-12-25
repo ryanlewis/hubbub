@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -437,6 +438,7 @@ func TestRealLimitStillParksAfterOneMessageWasHeld(t *testing.T) {
 func TestNewSettingsEndThePark(t *testing.T) {
 	old := ChannelRuntime{ID: "ch", Enabled: true, Settings: [32]byte{1}}
 	changed := ChannelRuntime{ID: "ch", Enabled: true, Settings: [32]byte{2}}
+	// The server that refused r_1 once takes everything after that.
 	parked := func(t *testing.T, ch ChannelRuntime) (*worker, *fakeAdapter) {
 		dir := t.TempDir()
 		fa := refusing(10*time.Minute, "r_1")
@@ -446,12 +448,13 @@ func TestNewSettingsEndThePark(t *testing.T) {
 		enqueueAll(t, w, "r_1", "r_2")
 		workOff(w)
 		w.configure(ch)
+		fa.fn = nil
 		workOff(w)
 		return w, fa
 	}
 	t.Run("changed", func(t *testing.T) {
 		_, fa := parked(t, changed)
-		wantCalls(t, fa, "r_1", "r_2")
+		wantCalls(t, fa, "r_1", "r_1", "r_2")
 	})
 	t.Run("the same", func(t *testing.T) {
 		w, fa := parked(t, old)
@@ -466,7 +469,7 @@ func TestNewSettingsEndThePark(t *testing.T) {
 		old.Adapter, changed.Adapter = fa, fa
 		w.configure(old)
 		fa.fn = func(n notify.Notification) error {
-			if n.RequestID != "r_1" {
+			if len(fa.calls) > 1 {
 				return nil
 			}
 			w.configure(changed)
@@ -474,7 +477,7 @@ func TestNewSettingsEndThePark(t *testing.T) {
 		}
 		enqueueAll(t, w, "r_1", "r_2")
 		workOff(w)
-		wantCalls(t, fa, "r_1", "r_2")
+		wantCalls(t, fa, "r_1", "r_1", "r_2")
 	})
 }
 
@@ -515,4 +518,102 @@ func TestRestoredParkIsCutToALoweredTTL(t *testing.T) {
 	workOff(w)
 	w.opts.TTL = 20 * time.Minute
 	wantParkedFor(t, restarted(t, w, fa), 20*time.Minute)
+}
+
+// fixDuring queues r_1 on a server that asks for a day, has the operator change
+// the channel with fix, and queues r_2 and r_3. It returns what the new server got
+// within a minute.
+func fixDuring(t *testing.T, sendTakes time.Duration, fix func(e *Engine, old, fixed ChannelRuntime)) []string {
+	var got []string
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(filepath.Join(dir, "spool"))
+		opts.TTL = 6 * time.Hour
+		e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
+		full := &fakeAdapter{fn: func(notify.Notification) error {
+			time.Sleep(sendTakes)
+			return adapter.RateLimited(time.Now().Add(24*time.Hour), "429")
+		}}
+		good := &fakeAdapter{}
+		old := ChannelRuntime{ID: "ch", Enabled: true, Adapter: full, Settings: [32]byte{1}}
+		send := func(id string) {
+			if err := e.Enqueue(note(id), "ch", false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		set(t, e, old)
+		send("r_1")
+		time.Sleep(5 * time.Second)
+		fix(e, old, ChannelRuntime{ID: "ch", Enabled: true, Adapter: good, Settings: [32]byte{2}})
+		send("r_2")
+		time.Sleep(20 * time.Second)
+		send("r_3")
+		time.Sleep(40 * time.Second)
+		e.Shutdown(time.Second)
+		got = good.calls
+	})
+	slices.Sort(got)
+	return got
+}
+
+func set(t *testing.T, e *Engine, ch ChannelRuntime) {
+	t.Helper()
+	if err := e.SetChannels([]ChannelRuntime{ch}); err != nil {
+		t.Error(err)
+	}
+}
+
+// The wait was asked for by a server or an account that is no longer in use, of
+// the refused message as much as of the rest.
+func TestFixedChannelSendsAtOnce(t *testing.T) {
+	off := ChannelRuntime{ID: "ch"}
+	for name, tc := range map[string]struct {
+		sendTakes time.Duration
+		fix       func(e *Engine, old, fixed ChannelRuntime)
+	}{
+		"in place": {0, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }},
+		"disabled meanwhile": {0, func(e *Engine, _, fixed ChannelRuntime) {
+			set(t, e, off)
+			time.Sleep(time.Minute)
+			set(t, e, fixed)
+		}},
+		"disabled again afterwards": {0, func(e *Engine, _, fixed ChannelRuntime) {
+			set(t, e, fixed)
+			set(t, e, off)
+			set(t, e, fixed)
+		}},
+		"in place during the send": {9 * time.Second, func(e *Engine, _, fixed ChannelRuntime) { set(t, e, fixed) }},
+		"disabled during the send": {9 * time.Second, func(e *Engine, _, fixed ChannelRuntime) {
+			go set(t, e, off)
+			time.Sleep(time.Second)
+			set(t, e, fixed)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, want := fixDuring(t, tc.sendTakes, tc.fix), []string{"r_1", "r_2", "r_3"}; !slices.Equal(got, want) {
+				t.Errorf("the new server got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestDisablingDoesNotEndAPark(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
+	ch := ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}}
+	set(t, e, ch)
+	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, fa.started, "the send never started")
+	close(fa.release)
+	set(t, e, ChannelRuntime{ID: "ch"})
+	set(t, e, ch)
+	waitUntil(t, e, "the park was not taken up again", func() bool {
+		w := e.workers["ch"]
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.park.left(time.Now()) > 9*time.Minute
+	})
 }

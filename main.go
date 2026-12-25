@@ -113,25 +113,15 @@ func run(configPath string) error {
 	grace := shutdownGrace(cfg.AttemptTimeout.Duration)
 	defer engine.Shutdown(grace)
 
-	// Every channel goes to the engine, disabled ones included: it has to tell
-	// a paused channel (keep its spool) from a removed one (settle the backlog
-	// and clean up).
-	syncWorkers := func(chs *config.ChannelSet) error {
-		var rts []outbox.ChannelRuntime
-		for _, ch := range chs.All() {
-			rts = append(rts, outbox.ChannelRuntime{ID: ch.ID, Enabled: ch.Enabled, Adapter: ch.Adapter, Settings: ch.Settings})
-		}
-		return engine.SetChannels(rts)
-	}
 	store.OnChannelsChange = func(chs *config.ChannelSet) {
-		if err := syncWorkers(chs); err != nil {
+		if err := engine.SetChannels(runtimes(chs)); err != nil {
 			slog.Error("channel reload left channels inactive", "err", err)
 		}
 	}
 	// At boot a spool that won't initialise is fatal: running on with a
 	// channel that silently fails every send is worse than not starting, and
 	// the supervisor plus the dead-man switch make the failure loud.
-	if err := syncWorkers(store.Channels()); err != nil {
+	if err := engine.SetChannels(runtimes(store.Channels())); err != nil {
 		return fmt.Errorf("outbox: %w", err)
 	}
 	// Not on ctx: the listeners go on answering while the last sends finish, and
@@ -239,4 +229,15 @@ func run(configPath string) error {
 		_ = ops.Shutdown(shutCtx)
 	}
 	return runErr
+}
+
+// runtimes is the channel set as the outbox takes it. Every channel goes to the
+// engine, disabled ones included: it has to tell a paused channel (keep its spool)
+// from a removed one (settle the backlog and clean up).
+func runtimes(chs *config.ChannelSet) []outbox.ChannelRuntime {
+	var rts []outbox.ChannelRuntime
+	for _, ch := range chs.All() {
+		rts = append(rts, outbox.ChannelRuntime{ID: ch.ID, Enabled: ch.Enabled, Adapter: ch.Adapter, Settings: ch.Settings})
+	}
+	return rts
 }
