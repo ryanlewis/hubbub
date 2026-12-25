@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ryanlewis/hubbub/internal/config"
@@ -333,48 +334,59 @@ const editorSeeds = 60
 // However a file writes its settings, opening the editor and saving with nothing
 // typed leaves every byte alone.
 func TestSavingUnchangedSettingsChangesNothing(t *testing.T) {
+	var mu sync.Mutex
 	shapes := map[string]bool{}
 	files, editable := 0, 0
-	for seed := range uint64(editorSeeds) {
-		g := &configGen{Rand: rand.New(rand.NewPCG(seed, 3)), shapes: shapes}
-		chans := g.channels()
-		if g.IntN(3) == 0 {
-			chans = strings.ReplaceAll(chans, "\n", "\r\n")
-		}
-		if _, err := config.ParseChannels([]byte(chans), "c"); err != nil {
-			t.Fatalf("seed %d: the generator wrote a file that does not load: %v\n%s", seed, err, chans)
-		}
-		files++
-		s, _, chansPath := adminServer(t)
-		writeFile(t, chansPath, chans)
+	t.Run("seeds", func(t *testing.T) {
+		for seed := range uint64(editorSeeds) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				g := &configGen{Rand: rand.New(rand.NewPCG(seed, 3)), shapes: map[string]bool{}}
+				chans := g.channels()
+				if g.IntN(3) == 0 {
+					chans = strings.ReplaceAll(chans, "\n", "\r\n")
+				}
+				if _, err := config.ParseChannels([]byte(chans), "c"); err != nil {
+					t.Fatalf("seed %d: the generator wrote a file that does not load: %v\n%s", seed, err, chans)
+				}
+				s, _, chansPath := adminServer(t)
+				writeFile(t, chansPath, chans)
 
-		for _, id := range []string{"ntfy", "email", "old"} {
-			body, ok := openEditor(t, s, id)
-			if !ok {
-				continue
-			}
-			editable++
-			rec := saveSettings(t, s, id, body, false)
-			if rec.Code != http.StatusOK || !strings.Contains(banner(rec), "Nothing to change") {
-				t.Fatalf("seed %d: saving %s unchanged: status %d, %q\n%s\nsubmitted:\n%s", seed, id, rec.Code, banner(rec), chans, body)
-			}
-			if rec := saveSettings(t, s, id, body, true); rec.Code != http.StatusOK {
-				t.Fatalf("seed %d: confirming %s unchanged: %d %q", seed, id, rec.Code, banner(rec))
-			}
-			if got := read(t, chansPath); got != chans {
-				t.Fatalf("seed %d: saving %s unchanged rewrote the file:\n%q\n%q", seed, id, chans, got)
-			}
-			// One line more is that line and nothing else.
-			if rec := saveSettings(t, s, id, "# extra\r\n"+body, true); rec.Code != http.StatusOK {
-				t.Fatalf("seed %d: adding a line to %s: %d %q\n%s", seed, id, rec.Code, banner(rec), chans)
-			}
-			got := read(t, chansPath)
-			if i := strings.Index(got, "# extra"); i < 0 || got[:i]+got[i+strings.Index(got[i:], "\n")+1:] != chans {
-				t.Fatalf("seed %d: adding a line to %s changed more:\n%q\n%q", seed, id, chans, got)
-			}
-			writeFile(t, chansPath, chans)
+				edited := 0
+				for _, id := range []string{"ntfy", "email", "old"} {
+					body, ok := openEditor(t, s, id)
+					if !ok {
+						continue
+					}
+					edited++
+					rec := saveSettings(t, s, id, body, false)
+					if rec.Code != http.StatusOK || !strings.Contains(banner(rec), "Nothing to change") {
+						t.Fatalf("seed %d: saving %s unchanged: status %d, %q\n%s\nsubmitted:\n%s", seed, id, rec.Code, banner(rec), chans, body)
+					}
+					if rec := saveSettings(t, s, id, body, true); rec.Code != http.StatusOK {
+						t.Fatalf("seed %d: confirming %s unchanged: %d %q", seed, id, rec.Code, banner(rec))
+					}
+					if got := read(t, chansPath); got != chans {
+						t.Fatalf("seed %d: saving %s unchanged rewrote the file:\n%q\n%q", seed, id, chans, got)
+					}
+					// One line more is that line and nothing else.
+					if rec := saveSettings(t, s, id, "# extra\r\n"+body, true); rec.Code != http.StatusOK {
+						t.Fatalf("seed %d: adding a line to %s: %d %q\n%s", seed, id, rec.Code, banner(rec), chans)
+					}
+					got := read(t, chansPath)
+					if i := strings.Index(got, "# extra"); i < 0 || got[:i]+got[i+strings.Index(got[i:], "\n")+1:] != chans {
+						t.Fatalf("seed %d: adding a line to %s changed more:\n%q\n%q", seed, id, chans, got)
+					}
+					writeFile(t, chansPath, chans)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				maps.Copy(shapes, g.shapes)
+				files++
+				editable += edited
+			})
 		}
-	}
+	})
 	// The property says nothing about a spelling that was never written.
 	if want := 15; len(shapes) != want || editable < files {
 		t.Errorf("%d shapes (want %d), %d blocks edited in %d files: %v", len(shapes), want, editable, files, slices.Sorted(maps.Keys(shapes)))

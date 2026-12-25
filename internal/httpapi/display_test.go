@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"html"
 	"math/rand/v2"
 	"net/http"
@@ -55,41 +56,44 @@ func (g *configGen) keys() string {
 // a key, the characters shown on purpose.
 func TestNoStoredCredentialReachesThePage(t *testing.T) {
 	for seed := range uint64(editorSeeds) {
-		g := &configGen{Rand: rand.New(rand.NewPCG(seed, 5)), shapes: map[string]bool{}}
-		chans, keys := g.channels(), g.keys()
-		if g.IntN(3) == 0 {
-			chans, keys = strings.ReplaceAll(chans, "\n", "\r\n"), strings.ReplaceAll(keys, "\n", "\r\n")
-		}
-		if _, err := config.ParseKeys([]byte(keys), "k"); err != nil {
-			t.Fatalf("seed %d: the generator wrote a file that does not load: %v\n%s", seed, err, keys)
-		}
-		s, keysPath, chansPath := adminServer(t)
-		writeFile(t, chansPath, chans)
-		writeFile(t, keysPath, keys)
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			g := &configGen{Rand: rand.New(rand.NewPCG(seed, 5)), shapes: map[string]bool{}}
+			chans, keys := g.channels(), g.keys()
+			if g.IntN(3) == 0 {
+				chans, keys = strings.ReplaceAll(chans, "\n", "\r\n"), strings.ReplaceAll(keys, "\n", "\r\n")
+			}
+			if _, err := config.ParseKeys([]byte(keys), "k"); err != nil {
+				t.Fatalf("seed %d: the generator wrote a file that does not load: %v\n%s", seed, err, keys)
+			}
+			s, keysPath, chansPath := adminServer(t)
+			writeFile(t, chansPath, chans)
+			writeFile(t, keysPath, keys)
 
-		check := func(what string, rec *httptest.ResponseRecorder) {
-			t.Helper()
-			page := html.UnescapeString(rec.Body.String())
-			for _, secret := range g.secrets {
-				if len(secret) > keyPrefixLen*2 {
-					secret = secret[keyPrefixLen:]
-				}
-				if strings.Contains(page, secret) {
-					t.Fatalf("seed %d: %s shows %q\n%s\n%s", seed, what, secret, chans, keys)
+			check := func(what string, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				page := html.UnescapeString(rec.Body.String())
+				for _, secret := range g.secrets {
+					if len(secret) > keyPrefixLen*2 {
+						secret = secret[keyPrefixLen:]
+					}
+					if strings.Contains(page, secret) {
+						t.Fatalf("seed %d: %s shows %q\n%s\n%s", seed, what, secret, chans, keys)
+					}
 				}
 			}
-		}
-		k, c := etags(t, s)
-		check("a caller delete", adminPost(t, s, "/admin/callers/dev/delete", adminEmail, url.Values{"etag": {k}}))
-		check("a refused create", adminPost(t, s, "/admin/channels", adminEmail, url.Values{"etag": {c}, "id": {"old"}, "type": {"ntfy"}}))
-		for _, id := range []string{"ntfy", "email", "old"} {
-			check("the editor", adminGet(t, s, "/admin?edit="+id, adminEmail))
-			check("a delete", deleteChannel(t, s, id))
-			if body, ok := openEditor(t, s, id); ok {
-				check("a changed save", saveSettings(t, s, id, "helo = \"new\"\r\n"+body, false))
-				check("a refused save", saveSettings(t, s, id, "broken\r\n"+body, false))
+			k, c := etags(t, s)
+			check("a caller delete", adminPost(t, s, "/admin/callers/dev/delete", adminEmail, url.Values{"etag": {k}}))
+			check("a refused create", adminPost(t, s, "/admin/channels", adminEmail, url.Values{"etag": {c}, "id": {"old"}, "type": {"ntfy"}}))
+			for _, id := range []string{"ntfy", "email", "old"} {
+				check("the editor", adminGet(t, s, "/admin?edit="+id, adminEmail))
+				check("a delete", deleteChannel(t, s, id))
+				if body, ok := openEditor(t, s, id); ok {
+					check("a changed save", saveSettings(t, s, id, "helo = \"new\"\r\n"+body, false))
+					check("a refused save", saveSettings(t, s, id, "broken\r\n"+body, false))
+				}
 			}
-		}
+		})
 	}
 }
 
