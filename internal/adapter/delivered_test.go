@@ -29,8 +29,10 @@ func wantUndelivered(t *testing.T, err error, want bool) {
 	}
 }
 
+// brief is long enough to get the message out on a busy machine: before that, a
+// timeout means something else.
 func brief(t *testing.T) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -121,7 +123,7 @@ func TestSMTPSaysWhetherItCanHaveArrived(t *testing.T) {
 		"dropped at DATA":           {map[string]string{"DATA": drop}, true},
 		"dropped in the body":       {map[string]string{"TEXT": drop}, true},
 		"refused after the dot":     {map[string]string{"BODY": "554 5.6.0 no"}, true},
-		"deferred after the dot":    {map[string]string{"BODY": "451 4.3.0 later"}, true},
+		"deferred after the dot":    {map[string]string{"BODY": "451 4.3.0 later"}, false},
 		"dropped after the dot":     {map[string]string{"BODY": drop}, false},
 		"silent after the dot":      {map[string]string{"BODY": hang}, false},
 		"nonsense after the dot":    {map[string]string{"BODY": "hello"}, false},
@@ -168,6 +170,8 @@ func untilSilent(t *testing.T, replies map[string]string) context.Context {
 	return context.Background()
 }
 
+// Not in parallel: a script that is being written while another case forks is held
+// open by that child for a moment, and running it then fails with "text file busy".
 func TestExecSaysWhetherItCanHaveArrived(t *testing.T) {
 	for name, tc := range map[string]struct {
 		script  string
@@ -187,7 +191,6 @@ func TestExecSaysWhetherItCanHaveArrived(t *testing.T) {
 		}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			a, _ := execFor(t, tc.script)
 			ctx := context.Background()
 			if tc.ctx != nil {

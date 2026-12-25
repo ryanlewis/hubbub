@@ -511,12 +511,14 @@ request that cannot succeed until `channels.toml` is edited.
 `failed: outcome unknown…` means that the message may have arrived. hubbub could
 not queue it, tried it once, and got nothing back that settles it: no answer
 before the response window closed, a connection that broke part-way, a `5xx` from
-ntfy or a proxy (other than `507`), or a script that failed. Nothing more will come
-of it, in the log either. A caller that sends it again may deliver it twice, and
-one that does not may lose it. For an alert, send it again.
+ntfy or a proxy (other than `507`), a `4xx` from a mail server that had the whole
+message, or a script that failed. Nothing more will come of it, in the log either.
+A caller that sends it again may deliver it twice, and one that does not may lose
+it. For an alert, send it again.
 
-A `failed: …` that says `not queued` without `outcome unknown` did not arrive, so
-send it again; later, if the channel is waiting out a rate limit.
+A `failed: …` that says `not queued` without `outcome unknown` did not arrive. Send
+it again, unless the reason is a refusal that will not change, such as `ntfy: 403`
+or `smtp: rcpt to: 550`; later, if the channel is waiting out a rate limit.
 
 `failed: not sent, but may be queued…` is rarer. hubbub did not try it, and cannot
 read the spool to see whether it is queued. If it is, it goes out later and the

@@ -134,8 +134,13 @@ func TestDirectSendIsCutOffWithTheWindow(t *testing.T) {
 	began := time.Now()
 	post(t, s.PublicMux(), "/v1/notify", devKey, alert)
 	// Without that it would go on until attempt_timeout, a second here.
-	if took := (<-ended).Sub(began); took > 700*time.Millisecond {
-		t.Errorf("the send went on for %v, want it to end with the %v window", took, s.Window)
+	select {
+	case at := <-ended:
+		if took := at.Sub(began); took > 700*time.Millisecond {
+			t.Errorf("the send went on for %v, want it to end with the %v window", took, s.Window)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no send began, or it never ended")
 	}
 }
 

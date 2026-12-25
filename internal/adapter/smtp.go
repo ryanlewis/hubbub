@@ -280,9 +280,11 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// whether this send happened.
 	if err := w.Close(); err != nil {
 		se := a.classify(ctx, "body", err)
-		// The dot is out. Without a refusal the server can have taken the message.
+		// The dot is out, so the server can have taken the message. Only a 5xx says
+		// that it did not: a 4xx is also what a server answers when it lost the
+		// filter or backend that it had just handed the message to.
 		var reply *textproto.Error
-		se.Undelivered = errors.As(err, &reply) && reply.Code >= 400
+		se.Undelivered = errors.As(err, &reply) && reply.Code >= 500
 		return se
 	}
 	// A QUIT that fails after the server accepted the message is not a
