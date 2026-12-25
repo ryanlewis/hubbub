@@ -27,13 +27,13 @@ Request fields:
   the plain-text alternative, and the only thing a text-only channel can show.
 - `html` — optional, max 131072 bytes. A rich body for channels that can render
   one (email); text-only channels ignore it. A fragment like `<p>done</p>` is
-  wrapped in a styled mail shell; anything starting `<!doctype` or `<html>` is
+  wrapped in a styled mail shell; anything starting `<!doctype` or `<html` is
   treated as a complete document and used verbatim, so a producer can own the
   markup. Passed through as written — control characters are stripped and
   nothing else is.
 - `priority` — optional: `low`, `default`, `high`, `urgent`. Display only. It
   never changes which channels fire.
-- `tags` — optional, max 16.
+- `tags` — optional, max 16 of max 64 bytes each.
 - `channels` — optional. Narrows delivery to a subset of what the key permits
   and can never widen it. Omit it to reach every channel the key permits;
   naming one the key lacks is a 403, and an explicit `[]` is a 400 rather than a
@@ -49,8 +49,9 @@ Branch on the HTTP status, not on prose in the body:
   promise, not a receipt: the outcome is written to the operator's delivery log
   later, keyed by the `requestId` this call returned. Do not treat it as failure
   and do not retry on it.
-- `207` `partial` — mixed. The per-channel map in the body says which was which.
-- `400` — malformed request.
+- `207` `partial` — mixed, or every channel is disabled. The per-channel map in the
+  body says which was which.
+- `400` — malformed request, or the key has no channels at all.
 - `401` — missing or unknown key.
 - `403` — a named channel is not permitted for this key.
 - `429` `rate_capped` — global rate cap hit. Honour the `Retry-After` header.
