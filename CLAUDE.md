@@ -102,6 +102,8 @@ spec follows.
   `<class>-<enqueue-nanos>-<requestID>.json`, so lexicographic sort *is*
   delivery order (class `0` = test sends jump the queue). Atomic rename is the
   transaction; `claim()` decides which of two racing settlers owns the item.
+- `enqueue` writes first and evicts second, so a failed write drops nothing.
+  One alert evicts at most `evictPerAlert`, since its caller is waiting.
 - Retry classification lives in the adapter, not the worker: adapters return
   `adapter.Permanent/Retryable/RateLimited`, and the worker only knows those
   three kinds.
@@ -112,9 +114,16 @@ spec follows.
    waiting handler (`Registry.Resolve` reports whether one consumed it) or by
    writing a `terminal` line to the delivery log. A `202` is a promise settled
    later in the log, never over HTTP. Expiry, eviction, corruption and channel
-   removal each go through `settle`/`finish` for this reason. What the engine
+   removal each go through `settle`/`finishLocked` for this reason. What the engine
    clears without a worker goes through `dropSpooled`, which never takes a
-   message a worker still owns, nor one whose line a closing log would lose.
+   message a worker still owns, nor one whose line a closing log would lose. A
+   worker owns its spool until the engine calls `disown`, and settles nothing
+   after that. A message whose file will not unlink is remembered (`stuck`) and
+   never re-sent; unless it was delivered, it is settled when the file goes and
+   not before.
+   Known limit: that memory ends when the worker does: on disable, removal or
+   restart. A delivered message may then be sent again or get a second line, and
+   a refused one cleared by hand before the channel runs again gets none.
 2. **Transient failures must not delete messages.** A spool file that won't
    *parse* is corrupt and is dropped with a log line; a file that won't *read*
    (EIO, fd exhaustion, permissions) stays queued. The same distinction governs

@@ -1,13 +1,15 @@
 package outbox
 
 import (
+	"cmp"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,13 +49,40 @@ func newSpool(dir string) (*spool, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &spool{dir: dir}, nil
+	s := &spool{dir: dir}
+	s.sweepTemp()
+	return s, nil
+}
+
+// tempSuffix marks the temp files of this process. A write cleans up after
+// itself, so one with any other mark was left by a process that died part-way.
+// A pid would not do: in a container every run has the same one.
+var tempSuffix = "." + rand.Text() + ".tmp"
+
+// sweepTemp removes what earlier processes left half-written. They hold alert
+// text, and nothing else would ever look at them. This process's own are left
+// alone: a stopped worker can still be writing to a spool that is being opened
+// again or purged.
+func (s *spool) sweepTemp() {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return // whoever lists the spool next reports it
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tmp") || strings.HasSuffix(e.Name(), tempSuffix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			slog.Warn("stray temp file not removed", "dir", s.dir, "file", e.Name(), "err", err)
+		}
+	}
 }
 
 // put writes the item under a temp name, flushes it, then renames it into
-// place.
-func (s *spool) put(it *Item) error {
-	return s.write(fileName(it), it)
+// place. Returns the name it got.
+func (s *spool) put(it *Item) (string, error) {
+	name := fileName(it)
+	return name, s.write(name, it)
 }
 
 // rewrite persists updated attempt state under the SAME name, keeping the
@@ -84,7 +113,7 @@ func (s *spool) write(name string, it *Item) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(s.dir, name+".tmp")
+	tmp := filepath.Join(s.dir, name+tempSuffix)
 	if err := writeSync(tmp, data); err != nil {
 		// A temp file from a failed write is invisible to list(), which filters
 		// on .json, so nothing would ever clean it up.
@@ -138,13 +167,11 @@ func syncDir(dir string) error {
 }
 
 // claim removes name and reports whether this caller is the one that unlinked
-// it. A file that was already gone belongs to whoever removed it: two settlers
-// racing over the same item — a worker finishing while its channel's spool is
-// purged, say — would otherwise both write a terminal line for it.
+// it. Every unlink of a message goes through here.
 //
-// Every unlink goes through here and every caller has to look at the bool.
-// There used to be a remove() wrapper that dropped it, and the worker's finish
-// path silently settled items the reaper had already settled.
+// The engine has to look at the bool: two of its sweeps racing over the same item
+// would otherwise both write a terminal line for it. A worker need not, because
+// nobody else settles anything while it owns the spool; see disown.
 func (s *spool) claim(name string) (bool, error) {
 	if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
 		if os.IsNotExist(err) {
@@ -169,7 +196,7 @@ func (s *spool) list() ([]string, error) {
 		}
 		names = append(names, e.Name())
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -209,38 +236,24 @@ func (s *spool) count() (int, error) {
 	return len(names), err
 }
 
-// oldestEvictable returns the filename of the oldest spooled item ("" if none)
-// — the eviction victim when the spool is full. Names in skip are never
-// chosen; the caller passes the item currently mid-delivery (settling it as
-// "dropped" would report a failure for a message the upstream is about to
-// accept) and any it has already delivered but couldn't unlink.
+// oldestFirst returns the names in the order the cap evicts them, without those
+// this hub did not write; the drain loop settles them as corrupt.
 //
-// Oldest by *enqueue time*, across both classes: the design's eviction rule is
-// plain evict-oldest. Exempting test sends would let the unauthenticated ops
-// CTA push out an entire real backlog one fire at a time, and lexicographic
-// order can't be used either — that sorts class "0" first, which is delivery
-// order, not age.
-func (s *spool) oldestEvictable(skip map[string]struct{}) (string, error) {
-	names, err := s.list()
-	if err != nil {
-		return "", err
-	}
-	var victim string
-	var oldest int64
-	for _, n := range names {
-		if _, skipped := skip[n]; skipped {
-			continue
-		}
-		ns, ok := enqueueNanosFromName(n)
-		if !ok {
-			// Not a name this hub wrote; the drain loop settles it as corrupt.
-			continue
-		}
-		if victim == "" || ns < oldest {
-			victim, oldest = n, ns
-		}
-	}
-	return victim, nil
+// By *enqueue time*, across both classes: the design's eviction rule is plain
+// evict-oldest. Exempting test sends would let the unauthenticated ops CTA push
+// out an entire real backlog one fire at a time, and lexicographic order can't
+// be used either — that sorts class "0" first, which is delivery order, not age.
+func oldestFirst(names []string) []string {
+	byAge := slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		_, ok := enqueueNanosFromName(n)
+		return !ok
+	})
+	slices.SortStableFunc(byAge, func(a, b string) int {
+		x, _ := enqueueNanosFromName(a)
+		y, _ := enqueueNanosFromName(b)
+		return cmp.Compare(x, y)
+	})
+	return byAge
 }
 
 // enqueueNanosFromName recovers the enqueue timestamp encoded in a spool

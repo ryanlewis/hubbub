@@ -201,7 +201,7 @@ allowed_emails = ["you@example.com"]
 | `rate_cap_per_hour` | `60` | Global cap across all keys. Must be ≥ 1 — there is no "unlimited" |
 | `response_window` | `2.5s` | How long a request waits on delivery outcomes |
 | `queue_ttl` | `6h` | How long an undeliverable message stays queued before it's dropped |
-| `spool_cap_per_channel` | `100` | Pending messages per channel; over cap, the oldest is evicted |
+| `spool_cap_per_channel` | `100` | Pending messages per channel; over cap, the oldest is evicted. After you lower it, a longer backlog shrinks as new alerts arrive |
 | `drain_pace` | `2s` | Gap between sends when draining a backlog |
 | `attempt_timeout` | `10s` | Per-attempt timeout handed to the adapter |
 | `[heartbeat]` | *(absent)* | Dead-man's-switch ping target. Any provider works. Absent logs a startup warning — it is the only thing that notices a dead process, VM or outbound path |
@@ -793,6 +793,9 @@ apply until a restart).
   restart.
 - **Nothing is dropped without a log line.** Expiry, eviction, corruption and
   channel removal each write a terminal record with the request id.
+- **An alert that cannot be queued costs only itself.** If the spool cannot be
+  written, on a full disk say, the caller is told and what is already queued
+  stays queued.
 - **A channel outage is late delivery, not loss.** Messages queue through the
   outage, bounded by `queueTTL` and `spoolCapPerChannel` (evict-oldest — fresh
   news beats stale news), and drain paced and oldest-first on recovery.

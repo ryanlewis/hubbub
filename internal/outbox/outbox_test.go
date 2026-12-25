@@ -298,7 +298,7 @@ func TestTTLExpiryDropsWithLogLine(t *testing.T) {
 
 	// Pre-spool an item already past its TTL.
 	it := &Item{Notification: note("r_5"), Channel: "ch", EnqueuedAt: time.Now().Add(-time.Minute), NotBefore: time.Now().Add(-time.Minute)}
-	if err := w.sp.put(it); err != nil {
+	if _, err := w.sp.put(it); err != nil {
 		t.Fatal(err)
 	}
 	go w.run()
@@ -421,7 +421,7 @@ func TestEvictionSkipsAnAlreadyDeliveredItem(t *testing.T) {
 	// r_stuck was delivered and settled, but its file wouldn't unlink.
 	names, _ := w.sp.list()
 	w.mu.Lock()
-	w.stuck[names[0]] = struct{}{}
+	w.stuck[names[0]] = verdict{outcome: Outcome{OK: true}}
 	w.mu.Unlock()
 
 	_ = w.enqueue(note("r_new"), false) // over cap
@@ -597,7 +597,7 @@ func TestTestSendsExpireLikeAnythingElse(t *testing.T) {
 		Notification: note("r_test"), Channel: "ch", Test: true,
 		EnqueuedAt: time.Now().Add(-time.Hour), NotBefore: time.Now().Add(-time.Hour),
 	}
-	if err := w.sp.put(it); err != nil {
+	if _, err := w.sp.put(it); err != nil {
 		t.Fatal(err)
 	}
 	go w.run()
@@ -689,10 +689,9 @@ func TestDeliveredItemThatCannotBeRemovedIsNotResent(t *testing.T) {
 	}
 }
 
-// Winning the unlink is what grants the right to settle. The engine's sweeps
-// claim items the same way a worker does, so an item that vanished from under
-// this worker has already been reported by one of them — settling it again puts
-// two contradictory terminal lines under one request id.
+// The engine disowns a worker before its sweeps claim anything, so an item that
+// vanished from under this worker has already been reported by one of them —
+// settling it again puts two contradictory terminal lines under one request id.
 func TestAnAlreadyClaimedItemIsNotSettledTwice(t *testing.T) {
 	dir := t.TempDir()
 	w, _ := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
@@ -707,14 +706,16 @@ func TestAnAlreadyClaimedItemIsNotSettledTwice(t *testing.T) {
 
 	// Another settler gets there first: the disabled-channel reaper, or the purge
 	// of a channel that left the config. It owns the terminal line.
+	w.disown()
 	claimed, err := w.sp.claim(names[0])
 	if err != nil || !claimed {
 		t.Fatalf("claim = %v, %v", claimed, err)
 	}
 
-	gone := w.finish(names[0], "r_raced", "test", Outcome{Channel: "ch", Status: "ok", OK: true}, "ok")
-	if !gone {
-		t.Error("finish should report the file as gone — it is")
+	it := &Item{Notification: note("r_raced")}
+	w.finishItem(names[0], it, Outcome{Channel: "ch", Status: "ok", OK: true}, "ok")
+	if len(w.stuck) != 0 {
+		t.Error("the item is remembered, though it is somebody else's")
 	}
 	for _, r := range readLog(t, dir) {
 		if r.RequestID == "r_raced" && r.Kind == "terminal" {
@@ -745,7 +746,7 @@ func TestSpoolTempFileIsCleanedUpWhenTheRenameFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := sp.put(it); err == nil {
+	if _, err := sp.put(it); err == nil {
 		t.Fatal("put should have failed: the destination is a non-empty directory")
 	}
 	entries, err := os.ReadDir(spoolDir)
@@ -879,7 +880,7 @@ func TestDisabledChannelBacklogStillExpires(t *testing.T) {
 
 	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
 	stale := time.Now().Add(-2 * time.Hour) // testOpts TTL is 1h
-	if err := sp.put(&Item{Notification: note("r_parked"), Channel: "ch", EnqueuedAt: stale, NotBefore: stale}); err != nil {
+	if _, err := sp.put(&Item{Notification: note("r_parked"), Channel: "ch", EnqueuedAt: stale, NotBefore: stale}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1013,7 +1014,7 @@ func spoolItem(t *testing.T, dir, channel, reqID string, age time.Duration) *spo
 		t.Fatal(err)
 	}
 	at := time.Now().Add(-age)
-	if err := sp.put(&Item{Notification: note(reqID), Channel: channel, EnqueuedAt: at, NotBefore: at}); err != nil {
+	if _, err := sp.put(&Item{Notification: note(reqID), Channel: channel, EnqueuedAt: at, NotBefore: at}); err != nil {
 		t.Fatal(err)
 	}
 	return sp
