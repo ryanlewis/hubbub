@@ -8,5 +8,9 @@ http://notify.example.com {
 	# auth = "tailscale" a proxied request has no identity anyway (it arrives
 	# from loopback); this keeps the page from being offered at all.
 	respond /admin* 404
-	reverse_proxy 127.0.0.1:8000
+	reverse_proxy 127.0.0.1:8000 {
+		# Caddy would say http, as that is how the request reached it. The curl
+		# examples and /openapi.json would then give an http:// address.
+		header_up X-Forwarded-Proto https
+	}
 }

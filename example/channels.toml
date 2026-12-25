@@ -62,8 +62,8 @@ token = ""
 # command = "/opt/hubbub/sms.sh"
 # args = ["--to", "+15550000"]
 
-# enabled = false parks a channel without deleting its credentials, and a
-# parked block is not validated — so you can strip a dead channel's settings
+# enabled = false parks a channel without deleting its credentials. Of a parked
+# block only the type is checked, so you can strip a dead channel's settings
 # without taking the rest of this file down with it.
 #
 # [standby]

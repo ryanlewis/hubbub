@@ -79,14 +79,16 @@ flowchart LR
 ```
 
 A request is authenticated, validated, rate-capped, then enqueued into a
-per-channel spool. Each channel has exactly one serial delivery worker, so
-per-channel ordering is free and shell-out adapters never race themselves.
+per-channel spool. Each channel has exactly one delivery worker, so its alerts go
+out in order and its script never runs twice at once. The exception to the order is
+an alert that has to be tried again: newer ones do not wait for it, so "recovered"
+can arrive before "failed".
 
 The HTTP handler waits a short **response window** (default 2.5s) and answers
 with whatever is known by then: finished attempts report concretely, anything
 still in flight reports `queued`. Retries, backoff and backlogs live *behind*
-the response, so a blackholed channel can never hang a caller — worst-case
-latency is the window, exactly.
+the response, so a blackholed channel can never hang a caller — the longest a
+request takes is about the window, plus the time to write it to disk.
 
 ## Quick start
 
@@ -142,7 +144,9 @@ credentials.
 
 A hand edit is live within about four seconds: the files are read every two, and
 a change loads once two reads in a row agree, so a file caught half-written is
-left alone. A dashboard save is live at once.
+left alone. A dashboard save is live at once, with one exception: after a channel is
+disabled or deleted, the next change to `channels.toml` waits until the send that
+channel was on is over, at most 18 seconds.
 
 A blank file counts as broken, not as "remove everything", and the dashboard
 will not edit one until you restore it. To remove every caller or channel by
@@ -194,6 +198,10 @@ auth = "exe-dev"
 allowed_emails = ["you@example.com"]
 ```
 
+Relative paths, the defaults included, count from the directory hubbub is started
+in, not from this file. Under the shipped systemd unit that is `/`, so write them in
+full there: `/etc/hubbub/keys.toml`, `/var/lib/hubbub/spool`.
+
 | Field | Default | Meaning |
 |---|---|---|
 | `public_port` | `8080` | Caller-facing API |
@@ -208,6 +216,7 @@ allowed_emails = ["you@example.com"]
 | `drain_pace` | `2s` | Gap between sends when draining a backlog |
 | `attempt_timeout` | `10s` | Per-attempt timeout handed to the adapter. An email that has been handed over gets up to 60 s more for the mail server to confirm it, and the channel's queue waits meanwhile: a server that takes 40 s for each lets about 85 emails an hour through. If alerts keep coming faster than that, the backlog grows to `spool_cap_per_channel` and the oldest are dropped |
 | `[heartbeat]` | *(absent)* | Dead-man's-switch ping target. Any provider works. Absent logs a startup warning — it is the only thing that notices a dead process, VM or outbound path |
+| `heartbeat.interval` | `60s` | Time between pings |
 
 Durations are strings (`"30s"`, `"2.5s"`, `"6h"`), since TOML has no duration
 type. Unknown settings are rejected.
@@ -294,7 +303,8 @@ part.
 advertising STARTTLS is refused rather than downgraded, because the alternative
 is putting the password on the wire. `tls = "none"` with a `password` set fails
 the config load: Go's SMTP client won't transmit credentials over a bare
-connection anyway, so the channel would look configured and fail every send.
+connection, except to localhost, so the channel would look configured and fail
+every send.
 
 `rate_limit_cooldown` (default `15m`) is how long to park the channel after a
 `4xx` that names a send limit, such as "too many messages" or "rate limited". A
@@ -302,7 +312,7 @@ full mailbox, a fault at the server or a bare "try again later" is retried with
 the usual backoff, and holds back only its own message. SMTP has no
 `Retry-After`, and the generic retry backoff tops out at five minutes — which
 against a provider's daily quota is just a busier way to keep being refused. With
-several addresses the channel is parked only if none of them was accepted.
+several addresses the channel is parked only if nobody got the mail.
 
 With several addresses in `to`, `ok` means that the mail server accepted the mail
 for at least one of them. An address it refuses does not get that alert later, not
@@ -396,9 +406,11 @@ unseen. A child that you do leave running should not keep the script's stderr:
 start it with `2>/dev/null`. Otherwise each alert takes two seconds longer, and
 then the child's stderr is closed, which can end it.
 
-Write diagnostics to **stderr**: it becomes the `failed: <reason>` in the
-response and the delivery log, folded to a single line and clipped to 512 bytes.
-Write as much as you like; the rest is dropped. Stdout goes to `/dev/null`.
+Write diagnostics to **stderr**. If the script fails for good, that becomes the
+`failed: <reason>` in the response and the delivery log, folded to a single line and
+clipped to 512 bytes. If the alert is tried again, the start of it is in the service
+log instead, once per alert. Write as much as you like; the rest is dropped. Stdout
+goes to `/dev/null`.
 
 The per-attempt timeout (`attempt_timeout` in `hubbub.toml`) kills the **whole
 process group**, so a script that shelled out to a curl against a black-holed
@@ -454,8 +466,8 @@ never `.` or `..`. Anything else fails the load. One with a dot in it needs
 quotes in the header, as in `["home.phone"]`; without them, TOML reads a table
 `phone` inside `home`.
 
-`enabled = false` parks a channel without deleting its credentials, and a parked
-block isn't validated — so you can strip a dead channel's settings without
+`enabled = false` parks a channel without deleting its credentials. Of a parked block
+only the `type` is checked, so you can strip a dead channel's settings without
 taking the rest of the file down with it.
 
 **Enabling a channel grants no key anything.** New channels are deny-by-default
@@ -490,7 +502,7 @@ Authenticate with `Authorization: Bearer <key>`.
 The limits are on the text itself, not on how JSON writes it: `\u0416` counts as the
 two bytes of `Ж`.
 
-**Priority is display-only.** It maps to the ntfy priority header and to an
+**Priority is display-only.** It maps to ntfy's own priority and to an
 email subject prefix (`[HIGH]`, `[URGENT]`) plus `Importance`. It never changes
 which channels fire — otherwise a caller could escalate past its own permission
 list with `priority: urgent`.
@@ -531,10 +543,10 @@ tell delivered from dropped-silently.
 |---|---|---|
 | `200` | `delivered` | Every selected channel delivered inside the window |
 | `202` | `queued` | Accepted, nothing delivered yet. A **promise, not a receipt** |
-| `207` | `partial` | Mixed: some channels `ok`, others `queued`, `failed` or `disabled` |
+| `207` | `partial` | Mixed: some channels `ok`, others `queued`, `failed` or `disabled`. Also if all are `disabled` |
 | `502` | `failed` | Every selected channel failed, and hubbub will not try again |
 | `429` | `rate_capped` | A valid request over the global cap. Nothing was queued; carries `Retry-After` |
-| `400` / `401` / `403` | — | Malformed · bad credential · channel not permitted |
+| `400` / `401` / `403` | — | Malformed, or the key has no channels at all · bad credential · channel not permitted |
 
 ```json
 {
@@ -553,7 +565,8 @@ own record of what happened.
 A `disabled` channel was never attempted, so it is not a permanent failure: a
 selection that is entirely disabled answers `207`, not `502`. That keeps it a
 visible config nag instead of inviting generic 5xx retry machinery to hammer a
-request that cannot succeed until `channels.toml` is edited.
+request that cannot succeed until `channels.toml` is edited. A channel that the key
+permits and that is not in `channels.toml` is reported as `disabled` too.
 
 `failed: outcome unknown…` means that the message may have arrived. hubbub could
 not queue it, tried it once, and got nothing back that settles it: no answer
@@ -605,7 +618,7 @@ curl -H "Authorization: Bearer $HUBBUB_RECENT_KEY" \
       "channel": "email",
       "title": "Backup failed",
       "priority": "high",
-      "outcome": "failed: smtp: 550 mailbox unavailable"
+      "outcome": "failed: smtp: rcpt to: 550 mailbox unavailable"
     }
   ],
   "count": 2,
@@ -622,7 +635,8 @@ the final outcome). `ts` is when hubbub answered the send and logged it: up to
 `response_window` after it came in, and not when a retry finally landed, so a
 message stays where it belongs in the timeline. Every field is always present; a
 `title` is empty only when the request line has already scrolled out of the read
-window and just its settled outcome remains.
+window and just its settled outcome remains. A test send has `test-cta` or
+`admin-test` as its `caller`, and an empty `priority`.
 
 | Parameter | Default | Notes |
 |---|---|---|
@@ -672,10 +686,10 @@ granted `recent = true` in [`keys.toml`](#keystoml--callers-and-permissions), or
 an operator identity on the dashboard's allowlist — so the log is also readable
 from the browser already trusted with channel credentials. A key that can only
 send gets a `403`, and so does an operator at an address
-[the dashboard](#the-dashboard) does not answer at. Every read is written to the
-delivery log — refusals with the caller id or allowlisted operator that was
-turned away, if the request had either, successful reads with the credential
-that was used and the query it ran. The response is
+[the dashboard](#the-dashboard) does not answer at. Every read, except one
+that ends in a `400` or `500`, is written to the delivery log — refusals with the
+caller id or allowlisted operator that was turned away, if the request had either,
+successful reads with the credential that was used and the query it ran. The response is
 `Cache-Control: no-store, private`, like the dashboard, because it is the same
 content in JSON.
 
@@ -703,7 +717,7 @@ each is a property of the deployment rather than of the API:
 | Injected | Why it can't be hardcoded |
 |---|---|
 | `channels` enum | Channel ids are whatever the operator configured. Includes disabled ones — naming one is a `disabled` result, not an error |
-| `servers[0].url` | Reconstructed from `X-Forwarded-Proto`/`-Host`, so a TLS-terminating proxy in front doesn't produce an `http://` base for an HTTPS-only hub |
+| `servers[0].url` | Reconstructed from `X-Forwarded-Proto`/`-Host`. A TLS-terminating proxy in front has to send the first, or an HTTPS-only hub gives an `http://` base |
 | `info.version` | Belongs to the binary, so a deployment can be identified from outside |
 
 The spec is only worth serving if it's true, so it is asserted against the real
@@ -724,9 +738,8 @@ field table is generated from the schemas rather than typed out, so a new field
 appears there the moment it appears in the contract.
 
 It is deliberately not Swagger UI, Redoc or Scalar. Those are 0.8–3.6 MB of
-vendored minified JavaScript to render a five-endpoint API, against a design
-whose one sanctioned browser asset is ~14 kB of HTMX — and a docs page that
-takes a bearer key is the last place to want a third-party bundle, CDN-hosted or
+vendored minified JavaScript to render an API of a few endpoints — and a docs page
+that takes a bearer key is the last place to want a third-party bundle, CDN-hosted or
 not. Server-rendering with `html/template`, already linked in for the landing
 page, adds nothing to the binary and keeps the module graph at two entries.
 
@@ -737,9 +750,9 @@ written to `localStorage` or a cookie, and sent to nothing but this hub — the
 request is same-origin and relative, so it can't follow the spec's `servers` URL
 somewhere else.
 
-This is the one page in hubbub where a credential is entered, so it is the one
-that carries a `Content-Security-Policy`: `default-src 'none'` with a
-per-request nonce for its own inline script and style, and `connect-src 'self'`.
+Credentials are entered here and on `/admin`, so both carry a strict
+`Content-Security-Policy`: `default-src 'none'` with a per-request nonce for the
+page's own inline script and style. Here `connect-src 'self'` is allowed as well.
 A test asserts the nonce changes between requests — a fixed one would be no
 better than `'unsafe-inline'`.
 
@@ -779,7 +792,7 @@ reach. That placement *is* the access control — these carry no auth of their o
 |---|---|
 | `GET /health` | Liveness: 200 with version and uptime. Also on the public port |
 | `GET /metrics` | Prometheus counters |
-| `POST /test/{channel}` | Fire a canned notification through one adapter, jumping the queue |
+| `POST /test/{channel}` | Fire a canned notification through one adapter, jumping the queue. Answers like `POST /v1/notify`, or `404` for an unknown channel and `409` for a disabled one. Does not count towards the rate cap |
 
 ## The dashboard
 
@@ -825,6 +838,11 @@ page to bounce to, so an anonymous request gets a `403`. `allowed_emails` holds
 Tailscale login names, which are not always email addresses: a GitHub-backed
 tailnet's look like `you@github`. The service user needs to reach the socket,
 which `tailscaled` creates world-writable on Linux.
+
+If `tailscaled` does not answer within two seconds, nobody has an identity: `/admin`
+answers `403`, and reading the log as an operator `401`. Bearer keys go on working.
+If it knows you but does not give the host's name, the Tailscale IP address still
+works.
 
 As hardening, your identity counts only at an address that is the host's own.
 Open the dashboard at one of these, with the port if it needs one:
@@ -939,10 +957,10 @@ Notes on how it treats your files, since they hold every credential you have:
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the
   address that made it, and counted in `notify_admin_changes_total`.
 
-Two things it deliberately will not do: rename a channel (that reads to the
-outbox as *channel removed*, which settles the backlog and deletes the spool),
-and edit `hubbub.toml` (read once at startup, so an edit would silently not
-apply until a restart).
+It will not rename a channel (that reads to the outbox as *channel removed*, which
+settles the backlog and deletes the spool), nor edit `hubbub.toml` (read once at
+startup, so an edit would silently not apply until a restart). It shows which callers
+may read the delivery log, but `recent` is granted by hand in `keys.toml`.
 
 ## Delivery guarantees
 
@@ -969,17 +987,21 @@ apply until a restart).
   So can one whose connection breaks. A channel whose spool directory could never
   be made gets no direct send. What is already queued stays queued.
 - **A channel outage is late delivery, not loss.** Messages queue through the
-  outage, bounded by `queueTTL` and `spoolCapPerChannel` (evict-oldest — fresh
-  news beats stale news), and drain paced and oldest-first on recovery. Setting
-  the clock back does not make them wait for it to catch up.
-- **Retries stay on the same channel.** Timeouts, network errors and `5xx` are
-  retried with backoff; `4xx` never is. There is no cross-channel fallback — that
+  outage, bounded by `queue_ttl` and `spool_cap_per_channel` (evict-oldest — fresh
+  news beats stale news), and drain paced and oldest-first on recovery, apart from
+  those still waiting for their next try. Setting the clock back does not make them
+  wait for it to catch up.
+- **Retries stay on the same channel.** Timeouts and network errors are retried with
+  backoff, and so is a refusal that can pass: a `5xx` from ntfy, a `4xx` from a mail
+  server, exit `75` from a script. Any other refusal is final. The service log has the
+  reason for the first retry of each alert. There is no cross-channel fallback — that
   would bypass the permission boundary.
 - **A rate limit parks the whole channel.** After a `429` nothing is sent on that
   channel, test sends included, for as long as `Retry-After` asks: at least 30s,
-  at most `queueTTL`. Email waits out `rate_limit_cooldown`. New alerts are
-  `queued` meanwhile and still expire on time, other channels carry on, and a
-  restart does not end the wait. Changing the channel's own settings does, but not
+  at most `queue_ttl`. An alert that has less time left than that expires without a
+  second try. For email the wait is `rate_limit_cooldown`, within the same limits.
+  New alerts are `queued` meanwhile and still expire on time, other channels carry
+  on, and a restart does not end the wait. Changing the channel's own settings does, but not
   if you change them while the hub is down, or if the hub restarts while the
   channel is disabled. Then change a setting while the channel is enabled. A clock
   that is set forward, or a suspend, can end the wait early. Alerts that were
@@ -1127,7 +1149,7 @@ Two rules the codebase holds to:
 
 1. **Effectively stdlib.** The only dependency is `BurntSushi/toml`, which is
    itself dependency-free, so the whole module graph is two entries. Anything
-   further needs a real justification: the planned `exec` adapter is the
+   further needs a real justification: the `exec` adapter is the
    extension point for new behaviour, not third-party libraries.
 2. **Platform-agnostic core.** Anything tied to a specific host or provider is an
    adapter or a config value, never baked into the core.

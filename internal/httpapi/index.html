@@ -145,8 +145,8 @@ code; <code>result</code> repeats it in the body.</p>
   <tbody>
     <tr><td><b class="s2">200</b></td><td><code>delivered</code></td><td>Every selected channel delivered inside the response window</td></tr>
     <tr><td><b class="s2">202</b></td><td><code>queued</code></td><td>Accepted and durably spooled; nothing delivered yet</td></tr>
-    <tr><td><b class="s2">207</b></td><td><code>partial</code></td><td>Mixed — the per-channel map says which was which</td></tr>
-    <tr><td><b class="s4">400</b></td><td>—</td><td>Malformed, or a field the API doesn't know</td></tr>
+    <tr><td><b class="s2">207</b></td><td><code>partial</code></td><td>Mixed, or every channel is disabled — the per-channel map says which was which</td></tr>
+    <tr><td><b class="s4">400</b></td><td>—</td><td>Malformed, a field the API doesn't know, or a key with no channels</td></tr>
     <tr><td><b class="s4">401</b></td><td>—</td><td>Missing or unknown key</td></tr>
     <tr><td><b class="s4">403</b></td><td>—</td><td>Channel not permitted for this key</td></tr>
     <tr><td><b class="s4">429</b></td><td><code>rate_capped</code></td><td>Global cap hit; honour <code>Retry-After</code></td></tr>

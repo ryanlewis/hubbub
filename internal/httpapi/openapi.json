@@ -96,7 +96,7 @@
             }
           },
           "207": {
-            "description": "Partial: channels disagreed — some combination of delivered, queued, failed or disabled. Inspect `channels` per id.",
+            "description": "Partial: some combination of delivered, queued, failed or disabled, or every channel is disabled. Inspect `channels` per id.",
             "content": {
               "application/json": {
                 "schema": {
@@ -114,7 +114,7 @@
             }
           },
           "400": {
-            "description": "Malformed request: bad JSON, an unknown field, an unparseable priority, an over-length body, or `\"channels\": []` (omit the field instead — an empty list is a caller that computed no targets, and must not fan out to everything).",
+            "description": "Malformed request: bad JSON, an unknown field, an unparseable priority, an over-length body, or `\"channels\": []` (omit the field instead — an empty list is a caller that computed no targets, and must not fan out to everything). Also if the key is permitted no channels at all.",
             "content": {
               "application/json": {
                 "schema": {
@@ -147,7 +147,7 @@
             "description": "Global rate cap reached, and nothing was queued. Only valid requests count against the cap: a malformed or forbidden one gets its 400 or 403 whether or not the cap is reached. Not a 202: a cap has to look like an error so standard retry machinery honours it rather than reading it as success.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds until the cap window rolls over.",
+                "description": "Seconds until the next request is allowed.",
                 "schema": {
                   "type": "integer"
                 }
@@ -184,7 +184,7 @@
       "get": {
         "operationId": "recent",
         "summary": "Recent deliveries, newest first.",
-        "description": "A read of the hub's delivery log: what came in, which channel it went to and how it ended up. One item per notification *per channel* — a fan-out to two channels is two items sharing a `requestId`.\n\nOutcomes are reported as settled as the log knows them, so a notification that answered `202 queued` appears here with whatever its delivery eventually was.\n\n**Admin-scoped, and holding a valid key is not enough.** The log carries every caller's titles and caller ids, so reading it takes a key granted `recent = true` in `keys.toml` — or, from a browser, an operator identity this hub's admin allowlist permits. A key that can only send gets a `403`. Every read, refused or served, is recorded in the log it reads.\n\n**To poll:** send `since` set to the newest time you already hold, counting both `ts` and `settledAt` of every item, and check `truncated` — when it is true the answer was cut to `limit` and the *oldest* matching rows were dropped, so raise `limit` and ask again before advancing your cursor. An item resurfaces if its outcome settles after you last saw it, keeping its original `ts` and gaining a `settledAt`.\n\nThe read covers the tail of the log, not its whole history; older entries stay in the file for `grep`. Unknown query parameters, and a query string that does not parse, are rejected rather than ignored, so a misspelled filter cannot silently return everything. Of a parameter given twice, the first one counts.",
+        "description": "A read of the hub's delivery log: what came in, which channel it went to and how it ended up. One item per notification *per channel* — a fan-out to two channels is two items sharing a `requestId`.\n\nOutcomes are reported as settled as the log knows them, so a notification that answered `202 queued` appears here with whatever its delivery eventually was.\n\n**Admin-scoped, and holding a valid key is not enough.** The log carries every caller's titles and caller ids, so reading it takes a key granted `recent = true` in `keys.toml` — or, from a browser, an operator identity this hub's admin allowlist permits. A key that can only send gets a `403`. Every read, refused or served, is recorded in the log it reads, except one that ends in a `400` or `500`.\n\n**To poll:** send `since` set to the newest time you already hold, counting both `ts` and `settledAt` of every item, and check `truncated` — when it is true the answer was cut to `limit` and the *oldest* matching rows were dropped, so raise `limit` and ask again before advancing your cursor. An item resurfaces if its outcome settles after you last saw it, keeping its original `ts` and gaining a `settledAt`.\n\nThe read covers the tail of the log, not its whole history; older entries stay in the file for `grep`. Unknown query parameters, and a query string that does not parse, are rejected rather than ignored, so a misspelled filter cannot silently return everything. Of a parameter given twice, the first one counts.",
         "parameters": [
           {
             "name": "limit",
@@ -243,7 +243,7 @@
                       "channel": "email",
                       "title": "Backup failed",
                       "priority": "high",
-                      "outcome": "failed: smtp: 550 mailbox unavailable"
+                      "outcome": "failed: smtp: rcpt to: 550 mailbox unavailable"
                     }
                   ],
                   "count": 2,
@@ -521,7 +521,7 @@
           },
           "caller": {
             "type": "string",
-            "description": "The caller id from `keys.toml` that sent it — the caller, never the key."
+            "description": "The caller id from `keys.toml` that sent it — the caller, never the key. `test-cta` or `admin-test` for a test send."
           },
           "channel": {
             "type": "string",
@@ -533,7 +533,7 @@
           },
           "priority": {
             "type": "string",
-            "description": "The priority it was sent with, or empty where the request line is no longer in the window. Display only, exactly as on the way in."
+            "description": "The priority it was sent with, or empty where the request line is no longer in the window, or for a test send. Display only, exactly as on the way in."
           },
           "outcome": {
             "type": "string",

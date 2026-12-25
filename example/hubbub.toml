@@ -13,7 +13,7 @@ public_port = 8080
 rate_cap_per_hour = 60
 
 # How long a request waits on delivery outcomes before answering with
-# whatever is known. Worst-case response latency is exactly this.
+# whatever is known. The longest a request takes is about this.
 response_window = "2.5s"
 
 # Outbox tuning. A message that can't be delivered within queue_ttl is dropped
@@ -25,6 +25,7 @@ spool_cap_per_channel = 100
 drain_pace = "2s"        # gap between sends when draining a backlog
 attempt_timeout = "10s"  # per-attempt timeout; email gets up to 60s more to be confirmed
 
+# Relative paths count from the directory hubbub is started in, not from this file.
 delivery_log = "example/delivery.log"
 keys_file = "example/keys.toml"
 channels_file = "example/channels.toml"
