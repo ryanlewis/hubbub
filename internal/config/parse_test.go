@@ -292,3 +292,147 @@ func TestOpsBind(t *testing.T) {
 		})
 	}
 }
+
+// The decoder walks a table in Go's random map order, so a file holding both
+// spellings loads differently from one read to the next. One lucky pass proves
+// nothing: loop until the wrong answer would have shown itself.
+const caseTwinLoads = 200
+
+func TestSettingNamesDifferingOnlyInCaseAreRefused(t *testing.T) {
+	keys := func(src []byte) error { _, err := ParseKeys(src, "f.toml"); return err }
+	channels := func(src []byte) error { _, err := ParseChannels(src, "f.toml"); return err }
+	types := func(src []byte) error { _, err := DeclaredTypes(src, "f.toml"); return err }
+	hubPath := filepath.Join(t.TempDir(), "f.toml")
+	hub := func(src []byte) error {
+		write(t, hubPath, string(src))
+		_, err := LoadConfig(hubPath)
+		return err
+	}
+
+	const secret = "nh_aaaaaaaaaaaaaaaaaaaa"
+	const other = "nh_bbbbbbbbbbbbbbbbbbbb"
+	for _, tc := range []struct {
+		name  string
+		parse func([]byte) error
+		src   string
+		want  []string // block, then both spellings
+	}{
+		{"caller key and grants", keys,
+			"[dev]\nkey = \"" + secret + "\"\nKey = \"" + other + "\"\nchannels = [\"ntfy\"]\nChannels = [\"ntfy\", \"email\"]\n",
+			[]string{`caller "dev"`, `"Channels"`, `"channels"`}},
+		{"caller defaults", keys,
+			"[dev]\nkey = \"" + secret + "\"\nchannels = []\n[dev.defaults]\ntitle = \"a\"\nTitle = \"b\"\n",
+			[]string{`caller "dev"`, `"defaults.Title"`, `"defaults.title"`}},
+		{"caller defaults table itself", keys,
+			"[dev]\nkey = \"" + secret + "\"\nchannels = []\ndefaults.title = \"a\"\nDefaults.title = \"b\"\n",
+			[]string{`caller "dev"`, `"Defaults"`, `"defaults"`}},
+		{"inline caller", keys,
+			"dev = { key = \"" + secret + "\", KEY = \"" + other + "\", channels = [] }\n",
+			[]string{`caller "dev"`, `"KEY"`, `"key"`}},
+		{"dotted caller", keys,
+			"dev.key = \"" + secret + "\"\ndev.Key = \"" + other + "\"\ndev.channels = []\n",
+			[]string{`caller "dev"`, `"Key"`, `"key"`}},
+		// The decoder pairs names with strings.EqualFold, under which U+017F
+		// is an "s" — lower-casing both sides would let this one through.
+		{"unicode case folding", keys,
+			"[dev]\nkey = \"" + secret + "\"\nchannels = []\n\"channel\\u017f\" = [\"ntfy\"]\n",
+			[]string{`caller "dev"`, `"channels"`, `"channelſ"`}},
+		{"channel type", channels,
+			"[x]\ntype = \"ntfy\"\nType = \"smtp\"\ntopic = \"t\"\n",
+			[]string{`channel "x"`, `"Type"`, `"type"`}},
+		{"adapter setting", channels,
+			"[x]\ntype = \"ntfy\"\ntopic = \"t\"\nToken = \"" + secret + "\"\ntoken = \"" + other + "\"\n",
+			[]string{`channel "x"`, `"Token"`, `"token"`}},
+		{"disabled channel", channels,
+			"[x]\ntype = \"ntfy\"\nenabled = false\ntopic = \"a\"\n'Topic' = \"b\"\n",
+			[]string{`channel "x"`, `"Topic"`, `"topic"`}},
+		{"disabled channel, table in an array", channels,
+			"[x]\ntype = \"ntfy\"\nenabled = false\nextra = [{ a = 1, A = 2 }]\n",
+			[]string{`channel "x"`, `"extra.A"`, `"extra.a"`}},
+		{"disabled channel, array of tables", channels,
+			"[x]\ntype = \"ntfy\"\nenabled = false\n[[x.extra]]\na = 1\nA = 2\n",
+			[]string{`channel "x"`, `"extra.A"`, `"extra.a"`}},
+		{"declared type", types,
+			"[x]\ntype = \"ntfy\"\nType = \"smtp\"\n",
+			[]string{`channel "x"`, `"Type"`, `"type"`}},
+		{"hub setting", hub,
+			"rate_cap_per_hour = 60\nRate_Cap_Per_Hour = 6000\n",
+			[]string{`"Rate_Cap_Per_Hour"`, `"rate_cap_per_hour"`}},
+		{"hub table setting", hub,
+			"[ops]\nport = 2112\nPort = 2113\n",
+			[]string{`"ops.Port"`, `"ops.port"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var first string
+			for i := range caseTwinLoads {
+				err := tc.parse([]byte(tc.src))
+				if err == nil {
+					t.Fatalf("load %d accepted a file with two meanings", i)
+				}
+				if i == 0 {
+					first = err.Error()
+				} else if err.Error() != first {
+					t.Fatalf("one file, two complaints:\n%s\n%s", first, err)
+				}
+			}
+			for _, w := range append(tc.want, "f.toml") {
+				if !strings.Contains(first, w) {
+					t.Errorf("err = %s, want it to name %s", first, w)
+				}
+			}
+			if strings.Contains(first, secret) || strings.Contains(first, other) {
+				t.Errorf("the error repeats a credential: %s", first)
+			}
+		})
+	}
+}
+
+// Files that merely look like the above, and load today: refusing one would
+// stop a working hub from starting.
+func TestCaseCheckLeavesUnambiguousFilesAlone(t *testing.T) {
+	ring, err := ParseKeys([]byte(`
+[dev]
+Key = "nh_aaaaaaaaaaaaaaaaaaaa"
+CHANNELS = ["ntfy"]
+
+[Dev]
+key = "nh_bbbbbbbbbbbbbbbbbbbb"
+channels = []
+`), "k")
+	if err != nil {
+		t.Fatalf("ParseKeys: %v", err)
+	}
+	if c, ok := ring.Lookup("nh_aaaaaaaaaaaaaaaaaaaa"); !ok || c.ID != "dev" || !c.Permitted("ntfy") {
+		t.Errorf("a capitalised setting on its own stopped working: %+v", c)
+	}
+	if c, ok := ring.Lookup("nh_bbbbbbbbbbbbbbbbbbbb"); !ok || c.ID != "Dev" {
+		t.Errorf("caller ids differing in case are two callers, got %+v", c)
+	}
+
+	chans := []byte(`
+[a]
+Type = "ntfy"
+Topic = "t"
+
+[A]
+type = "ntfy"
+enabled = false
+`)
+	set, err := ParseChannels(chans, "c")
+	if err != nil {
+		t.Fatalf("ParseChannels: %v", err)
+	}
+	if len(set.IDs()) != 2 {
+		t.Errorf("ids = %v, want both A and a", set.IDs())
+	}
+	types, err := DeclaredTypes(chans, "c")
+	if err != nil || types["a"] != "ntfy" || types["A"] != "ntfy" {
+		t.Errorf("DeclaredTypes = %v, %v", types, err)
+	}
+
+	p := filepath.Join(t.TempDir(), "hubbub.toml")
+	write(t, p, "Public_Port = 9090\n")
+	if cfg, err := LoadConfig(p); err != nil || cfg.PublicPort != 9090 {
+		t.Errorf("LoadConfig = %+v, %v", cfg, err)
+	}
+}
