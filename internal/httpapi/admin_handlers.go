@@ -182,7 +182,7 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_create", id, s.Store.ReloadChannelsNow, saved)
-	s.ok(w, r, fmt.Sprintf("Created %q, disabled. Fill in its settings, then enable it.", id))
+	s.okChannels(w, r, fmt.Sprintf("Created %q, disabled. Fill in its settings, then enable it.", id), saved)
 }
 
 func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +221,7 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 	if !on {
 		note += " Its spool is kept, so queued messages will go out if you re-enable it."
 	}
-	s.ok(w, r, note)
+	s.okChannels(w, r, note, saved)
 }
 
 func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +286,7 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_settings", id, s.Store.ReloadChannelsNow, saved)
-	s.ok(w, r, fmt.Sprintf("Saved settings for %q.", id))
+	s.okChannels(w, r, fmt.Sprintf("Saved settings for %q.", id), saved)
 }
 
 func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
@@ -326,7 +326,7 @@ func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "channel_delete", id, s.Store.ReloadChannelsNow, saved)
-	s.ok(w, r, fmt.Sprintf("Deleted %q.", id))
+	s.okChannels(w, r, fmt.Sprintf("Deleted %q.", id), saved)
 }
 
 // onlyChannel reports whether id is all that channels.toml declares, disabled

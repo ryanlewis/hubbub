@@ -232,6 +232,11 @@ type adminView struct {
 	NewKey      *newKeyView
 	Confirm     *confirmView
 	Editing     string
+
+	// live is what the channels are taken from where the text of their file does not
+	// say it: their type, their state and which there are to grant. The store's set,
+	// unless a handler has a newer one.
+	live *config.ChannelSet
 }
 
 type adminChannel struct {
@@ -335,6 +340,9 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Version: Version,
 		Actor:   actor(r),
 	}
+	if v.live == nil {
+		v.live = s.Store.Channels()
+	}
 	// Each on its own: a key has to be revocable while channels.toml is in
 	// trouble, and a channel paused while keys.toml is.
 	chErr, keyErr := s.fillChannels(v), s.fillCallers(v)
@@ -370,10 +378,9 @@ func (s *Server) fillChannels(v *adminView) error {
 	v.ChansETag = chETag
 	v.ChansBlank = s.refuseBlank(s.Admin.Channels, chSrc)
 
-	live := s.Store.Channels()
 	for _, id := range tomledit.IDs(chSrc) {
 		c := adminChannel{ID: id}
-		if lc, ok := live.Get(id); ok {
+		if lc, ok := v.live.Get(id); ok {
 			c.Type, c.Enabled = lc.Type, lc.Enabled
 		}
 		page, err := editorPage(chSrc, id)
@@ -408,12 +415,11 @@ func (s *Server) fillCallers(v *adminView) error {
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
 	}
-	live := s.Store.Channels()
 	for _, c := range ring.Callers() {
 		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent, Keys: s.adminKeys(c)}
-		for _, ch := range live.IDs() {
+		for _, ch := range v.live.IDs() {
 			g := adminGrant{Channel: ch, Granted: c.Permitted(ch)}
-			if lc, ok := live.Get(ch); ok {
+			if lc, ok := v.live.Get(ch); ok {
 				g.Enabled = lc.Enabled
 			}
 			ac.Grants = append(ac.Grants, g)
@@ -1110,6 +1116,17 @@ func errText(err error) string {
 
 func (s *Server) ok(w http.ResponseWriter, r *http.Request, notice string) {
 	s.renderAdmin(w, r, &adminView{Notice: notice}, http.StatusOK)
+}
+
+// okChannels is ok after a save of the channels file. The store may still be loading
+// it, and the page would show the channels as they were a moment ago under a notice
+// that says otherwise.
+func (s *Server) okChannels(w http.ResponseWriter, r *http.Request, notice string, saved []byte) {
+	v := &adminView{Notice: notice}
+	if set, err := config.ParseChannels(saved, s.Admin.Channels.Path); err == nil {
+		v.live = set
+	}
+	s.renderAdmin(w, r, v, http.StatusOK)
 }
 
 // tomlHeader is the header line of a table. An id with a dot in it has to be
