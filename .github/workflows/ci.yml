@@ -14,22 +14,160 @@ permissions:
   contents: read
 
 jobs:
-  measure:
-    strategy:
-      fail-fast: false
-      matrix:
-        rep: [1, 2, 3, 4, 5, 6]
+  # Conventional Commits, checked in shell rather than by a marketplace action:
+  # the rule is a regex and a length, and the repo's whole stance is that a
+  # dependency has to earn itself.
+  commits:
+    name: Commit messages
+    runs-on: ubuntu-latest
+    # A scheduled run has no push range, so the check would fall through to the
+    # whole history and re-judge every commit already merged. The weekly run is
+    # here for govulncheck; keeping it single-purpose means a red cron means an
+    # advisory, not a subject line someone wrote a year ago.
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Subjects follow Conventional Commits
+        env:
+          # Through the environment, not ${{ }} inside the script: interpolating
+          # event data straight into a shell body is how workflows get injected.
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$PR_BASE" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ -z "${BEFORE//0/}" ]; then
+            # First push of a branch has no "before" to diff against, so the
+            # whole history is the range. Everything in it already conforms.
+            range="$AFTER"
+          else
+            range="$BEFORE..$AFTER"
+          fi
+
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          pattern="^($types)(\([a-z0-9,/-]+\))?!?: [^ ].*$"
+          failed=0
+
+          for sha in $(git rev-list --no-merges $range); do
+            subject=$(git log --format=%s -1 "$sha")
+            short=$(git rev-parse --short "$sha")
+
+            # git revert and git merge write their own subjects. Failing those
+            # would block a correct commit on a technicality nobody chose.
+            case "$subject" in
+              Revert\ \"*|"Merge "*) continue ;;
+            esac
+
+            # A squash merge arrives with " (#123)" appended. That suffix is
+            # GitHub's, not the author's, so it is measured out rather than
+            # spending someone's character budget — a subject written at the
+            # limit would otherwise fail only once it merged.
+            written=$(printf '%s' "$subject" | sed -E 's/ \(#[0-9]+\)$//')
+
+            if ! printf '%s' "$written" | grep -Eq "$pattern"; then
+              echo "::error::$short: not a Conventional Commit subject: $subject"
+              failed=1
+            elif [ "${#written}" -gt 72 ]; then
+              echo "::error::$short: subject is ${#written} chars, limit is 72: $subject"
+              failed=1
+            elif [ "${written%.}" != "$written" ]; then
+              echo "::error::$short: subject ends in a full stop: $subject"
+              failed=1
+            else
+              echo "  ok  $short  $subject"
+            fi
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo
+            echo "Expected: <type>(<scope>)!: <subject>   see the Commits section of CLAUDE.md"
+            exit 1
+          fi
+
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # go-version-file keeps CI pinned to whatever go.mod asks for, so
+      # bumping the toolchain is a one-line change in one place.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-      - name: Measure
+
+      # -race is the run that matters here: the outbox is workers plus atomic
+      # config swaps, and a data race there is a lost or duplicated delivery.
+      - name: Test
+        run: go test -race ./...
+
+  # Beside the tests, not before them: none of this needs their result, and the
+  # tests alone take most of a run.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The workflow is in the cache key to keep it apart from that of the tests.
+      # Under one key the job that ends first saves for both, and that is this
+      # one: the tests would then build everything for -race again in every run,
+      # until the next Go release.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/ci.yml
+
+      - name: Formatting
         run: |
-          sec() { local a=$(date +%s.%N); "$@" > /tmp/out 2>&1 || { cat /tmp/out; exit 1; }; echo "$(date +%s.%N) - $a" | bc; }
-          echo "PAIR rep=${{ matrix.rep }} compile_stale=$(sec go test -race -count=1 -run '^$' ./...) compile_fresh=$(sec go test -race -count=1 -run '^$' ./...)"
-          order="100 400 400 100"; [ $((${{ matrix.rep }} % 2)) = 0 ] && order="400 100 100 400"
-          for g in $order; do
-            echo "PAIR rep=${{ matrix.rep }} gogc$g=$(GOGC=$g sec go test -race -count=1 ./...)"
-          done
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      # The deploy artefact is a static Linux binary; catching a
+      # cross-compilation break in CI beats catching it mid-deploy. The settings
+      # are those of the build command in README, so this proves what is shipped.
+      - name: Cross-compile for deploy target
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: go build -trimpath -ldflags -w -o /dev/null .
+
+      # go.mod names the toolchain the deploy binary is built with, so a stale
+      # go.sum or an untidy require block is a difference between what CI proves
+      # and what ships. Cheap to assert, and it fails loudly rather than drifting.
+      - name: Verify modules
+        run: |
+          go mod tidy
+          go mod verify
+          git diff --exit-code go.mod go.sum
+
+      # Exit-code gate: a reachable vulnerability fails the job. The floor once
+      # sat on 1.26.1 with twenty reachable advisories, and nothing in the repo
+      # noticed the standard library going stale underneath it. Renovate bumps the
+      # go directive since, but its PR can be left lying, and only this turns red.
+      #
+      # Pinned like every other dependency: `@latest` would fetch and execute a
+      # release nobody in this repo has seen, and buys nothing, since the
+      # advisories are queried from vuln.go.dev at run time rather than baked
+      # into the binary. A custom manager in renovate.json5 bumps the version
+      # below, since nothing else in the repo would.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
