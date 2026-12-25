@@ -21,14 +21,15 @@ const (
 	// deployment set up, so it has no upper size this code controls — reading
 	// all of it would let a month of history decide how long a poll takes.
 	initialTailBytes = 2 << 20
-	// maxTailBytes is the hard ceiling on that growth.
+	// maxTailBytes is the hard ceiling on that growth, and what lies above it is
+	// neither returned nor reported as cut off.
 	//
 	// The window has to be able to grow, because most lines in the file are not
 	// deliveries: auth failures, admin edits and read audits all sit in the same
 	// log, and a burst of refusals from an internet scanner could otherwise push
 	// every real delivery out of a fixed window — answering a legitimate poll
 	// with "nothing happened" on a hub that delivered a minute ago.
-	maxTailBytes = 16 << 20
+	maxTailBytes = 32 << 20
 	// timeResolution is the precision this package reports timestamps at, and
 	// therefore the precision Query.Since is compared at.
 	//
@@ -113,26 +114,32 @@ func (l *Logger) Recent(q Query) (Page, error) {
 	if l == nil {
 		return Page{}, nil
 	}
+	return l.recent(q, initialTailBytes, maxTailBytes)
+}
+
+func (l *Logger) recent(q Query, first, most int64) (Page, error) {
 	// Grow the window until it holds what was asked for. Almost every read is
 	// answered by the first pass; the escalation exists for a log whose recent
 	// bytes are mostly not deliveries, where a fixed window would answer with
 	// silence and look exactly like a hub that had delivered nothing.
-	for window := int64(initialTailBytes); ; window *= 4 {
-		buf, partial, err := l.tail(window)
+	for window := first; ; window = min(window*4, most) {
+		buf, partial, more, err := l.tail(window)
 		if err != nil {
 			return Page{}, err
 		}
 		page := parseRecent(buf, partial, q)
-		enough := q.Limit > 0 && len(page.Deliveries) >= q.Limit
-		if enough || !partial || window >= maxTailBytes {
+		// Exactly the limit is not enough: whether that cut anything off is only
+		// known once there is one more, or nothing left to read.
+		if page.Truncated || !more || window >= most {
 			return page, nil
 		}
 	}
 }
 
-// tail reads the last max bytes of the log, reporting whether the buffer starts
-// part-way through a record.
-func (l *Logger) tail(max int64) (buf []byte, partial bool, err error) {
+// tail reads the last max bytes of the log. It reports whether the buffer starts
+// part-way through a record, and whether there is more of the log above it. Those
+// are two questions: a window can start on a line with any number above.
+func (l *Logger) tail(max int64) (buf []byte, partial, more bool, err error) {
 	// The lock covers the size, not the read. Bytes below the recorded size are
 	// already written and never rewritten — the log is append-only — so a
 	// concurrent Append can only add beyond the range being read. Holding the
@@ -143,13 +150,13 @@ func (l *Logger) tail(max int64) (buf []byte, partial bool, err error) {
 	st, err := l.f.Stat()
 	l.mu.Unlock()
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	size := st.Size()
 	off := int64(0)
 	if size > max {
-		off = size - max
+		off, more = size-max, true
 	}
 	// One byte of overlap, so "did the window cut a line in half" is answered by
 	// looking rather than assumed. Dropping the first line unconditionally
@@ -165,14 +172,14 @@ func (l *Logger) tail(max int64) (buf []byte, partial bool, err error) {
 	// is appending to.
 	n, err := l.f.ReadAt(buf, off)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	buf = buf[:n]
 	if lead > 0 && len(buf) > 0 {
 		partial = buf[0] != '\n'
 		buf = buf[1:]
 	}
-	return buf, partial, nil
+	return buf, partial, more, nil
 }
 
 // parseRecent folds raw log lines into deliveries.
