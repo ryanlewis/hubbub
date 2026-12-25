@@ -12,6 +12,7 @@
 package adminauth
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -122,7 +123,21 @@ func (g *Guard) Identity(r *http.Request) (id Identity, authenticated, permitted
 	return id, true, g.Permits(id.Email)
 }
 
-// Protect wraps a handler so only allowlisted identities reach it.
+type contextKey struct{}
+
+// FromContext returns the identity Protect let through. There is none on a
+// request that did not pass it, whatever the request says about itself.
+//
+// Handlers read this instead of asking the provider again. A second answer can
+// differ from the one that opened the door, and a provider that has to look it
+// up gives none once the client has hung up.
+func FromContext(ctx context.Context) (Identity, bool) {
+	id, ok := ctx.Value(contextKey{}).(Identity)
+	return id, ok
+}
+
+// Protect wraps a handler so only allowlisted identities reach it, and hands it
+// the one it verified; see FromContext.
 func (g *Guard) Protect(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, authenticated, permitted := g.Identity(r)
@@ -148,7 +163,7 @@ func (g *Guard) Protect(h http.Handler) http.Handler {
 			}
 			http.Error(w, fmt.Sprintf("%s is not permitted to administer this hub", id.Email), http.StatusForbidden)
 		default:
-			h.ServeHTTP(w, r)
+			h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, id)))
 		}
 	})
 }

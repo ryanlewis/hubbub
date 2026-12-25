@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryanlewis/hubbub/internal/config"
 	"github.com/ryanlewis/hubbub/internal/dlog"
 )
 
@@ -73,7 +72,7 @@ func (s *Server) handleRecent(w http.ResponseWriter, r *http.Request) {
 	// header to make a cache treat it as private on its own.
 	w.Header().Set("Cache-Control", "no-store, private")
 
-	caller, ok := s.authorizeRecent(w, r)
+	reader, ok := s.authorizeRecent(w, r)
 	if !ok {
 		return
 	}
@@ -111,7 +110,7 @@ func (s *Server) handleRecent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.Metrics.RecentRead("ok")
-	s.auditRead(r, caller, q, len(items))
+	s.auditRead(reader, q, len(items))
 	writeJSON(w, http.StatusOK, recentResponse{Items: items, Count: len(items), Truncated: page.Truncated})
 }
 
@@ -133,32 +132,30 @@ func formatSettled(t time.Time) string {
 // of privilege, and leaving only refusals in the log would mean the successful
 // reads — the ones that actually disclosed something — are the invisible ones.
 // The query is recorded, never the rows it returned.
-func (s *Server) auditRead(r *http.Request, caller *config.Caller, q dlog.Query, returned int) {
-	rec := dlog.Record{
-		Kind:   "read",
-		Action: "recent",
-		Detail: fmt.Sprintf("limit=%d since=%q channel=%q returned=%d", q.Limit, formatSettled(q.Since), q.Channel, returned),
-	}
-	if caller != nil {
-		rec.CallerID = caller.ID
-	} else if s.Admin != nil {
-		// The other credential: an operator, recorded the way admin edits are.
-		id, _, _ := s.Admin.Guard.Identity(r)
-		rec.Actor = id.Email
-	}
-	s.Log.Append(rec)
+func (s *Server) auditRead(by recentReader, q dlog.Query, returned int) {
+	s.Log.Append(dlog.Record{
+		Kind:     "read",
+		CallerID: by.callerID,
+		Actor:    by.actor,
+		Action:   "recent",
+		Detail:   fmt.Sprintf("limit=%d since=%q channel=%q returned=%d", q.Limit, formatSettled(q.Since), q.Channel, returned),
+	})
 }
 
+// recentReader is who was let in to read the log, by one of its two
+// credentials: a key's caller, or an operator, recorded the way admin edits are.
+type recentReader struct{ callerID, actor string }
+
 // authorizeRecent gates the log behind an admin credential, answering the
-// request itself when it refuses. The caller it returns is the key that was
-// presented, nil for the admin-identity path.
+// request itself when it refuses. It returns who it verified, so that the line
+// written after the read names them without asking again.
 //
 // Reading is a strictly higher privilege than sending: the log holds every
 // caller's titles, caller ids and outcomes, so a key issued to a cron job — or
 // a low-trust token that leaks — must not become a window onto everyone else's
 // notifications. Two credentials qualify, and holding any valid key is not one
 // of them.
-func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (*config.Caller, bool) {
+func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (recentReader, bool) {
 	// A bearer key is answered on its own merits whenever one is presented, so
 	// a machine that sent the wrong key is told so plainly instead of quietly
 	// succeeding on some other credential the request happened to carry.
@@ -168,7 +165,7 @@ func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (*confi
 			// A bad credential, counted where credential-guessing is watched.
 			s.Metrics.AuthFailure()
 			s.denyRecent(w, r, "", "unauthorized", http.StatusUnauthorized, "missing or unknown bearer key")
-			return nil, false
+			return recentReader{}, false
 		}
 		if !caller.Recent {
 			// A good credential used outside its grant. Deliberately *not*
@@ -178,9 +175,9 @@ func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (*confi
 			// someone guessing keys.
 			s.denyRecent(w, r, caller.ID, "forbidden", http.StatusForbidden,
 				"this key may send but not read the delivery log; grant it with recent = true in keys.toml")
-			return nil, false
+			return recentReader{}, false
 		}
-		return caller, true
+		return recentReader{callerID: caller.ID}, true
 	}
 
 	// An allowlisted operator identity, so the log is readable from the browser
@@ -189,13 +186,13 @@ func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (*confi
 	// is only meaningful because the deployment's proxy asserts it. A hub with
 	// no [admin] block has no such identity, and falls through to the 401.
 	if s.Admin != nil {
-		if _, _, permitted := s.Admin.Guard.Identity(r); permitted {
-			return nil, true
+		if id, _, permitted := s.Admin.Guard.Identity(r); permitted {
+			return recentReader{actor: id.Email}, true
 		}
 	}
 	s.Metrics.AuthFailure()
 	s.denyRecent(w, r, "", "unauthorized", http.StatusUnauthorized, "missing or unknown bearer key")
-	return nil, false
+	return recentReader{}, false
 }
 
 // denyRecent refuses a read and leaves the evidence.

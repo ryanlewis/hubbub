@@ -1,6 +1,7 @@
 package adminauth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -182,5 +183,42 @@ func TestGuardDistinguishesAnonymousFromRefused(t *testing.T) {
 	}
 	if _, auth, perm := g.Identity(req(map[string]string{headerEmail: "ops@example.com"})); !auth || !perm {
 		t.Errorf("allowed: authenticated=%v permitted=%v, want true/true", auth, perm)
+	}
+}
+
+// What a handler reads is what Protect let through, and nothing else is there.
+func TestProtectHandsOnTheIdentityItVerified(t *testing.T) {
+	sock := fakeTailscaled(t, map[string]string{
+		"100.65.0.1:51000": `{"UserProfile":{"ID":42,"LoginName":"Ops@GitHub"}}`,
+	})
+	tailscaleReq := tsRequest("100.65.0.1:51000")
+	exeDevReq := req(map[string]string{headerEmail: "Ops@GitHub", headerUserID: "42"})
+	for name, tc := range map[string]struct {
+		p Provider
+		r *http.Request
+	}{
+		"tailscale": {newTailscale(sock), tailscaleReq},
+		"exe-dev":   {exeDev{}, exeDevReq},
+	} {
+		g, err := NewGuard(tc.p, []string{"ops@github"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id Identity
+		var ok bool
+		h := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { id, ok = FromContext(r.Context()) })
+
+		if h.ServeHTTP(nil, tc.r); ok || id != (Identity{}) {
+			t.Errorf("%s: unguarded, the handler was given %+v, %v", name, id, ok)
+		}
+		// Gone once the guard has let them in.
+		ctx, hangUp := context.WithCancel(context.Background())
+		g.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hangUp()
+			h(w, r)
+		})).ServeHTTP(httptest.NewRecorder(), tc.r.WithContext(ctx))
+		if want := (Identity{Email: "Ops@GitHub", UserID: "42"}); !ok || id != want {
+			t.Errorf("%s: the handler was given %+v, %v; want %+v", name, id, ok, want)
+		}
 	}
 }

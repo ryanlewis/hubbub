@@ -794,6 +794,81 @@ func TestEveryMutationWritesAnAuditLine(t *testing.T) {
 	}
 }
 
+// goneClient identifies a request the way a provider with a lookup does, which
+// ends when the connection it is for does. The client hangs up once it is in.
+type goneClient struct {
+	hangUp  context.CancelFunc
+	lookups int
+}
+
+func (p *goneClient) Identify(r *http.Request) (adminauth.Identity, bool) {
+	p.lookups++
+	if r.Context().Err() != nil {
+		return adminauth.Identity{}, false
+	}
+	p.hangUp()
+	return adminauth.Identity{Email: adminEmail}, true
+}
+
+func (*goneClient) LoginURL(string) string { return "" }
+func (*goneClient) Warning() string        { return "" }
+
+// The name in the log is the one that was let in, whether or not anybody is
+// still there when the line is written, and it is looked up once.
+func TestAuditNamesAnOperatorWhoHasGone(t *testing.T) {
+	for _, tc := range []struct{ method, path, body, kind string }{
+		{"POST", "/admin/channels/ntfy/toggle", "enable=0", "admin"},
+		{"POST", "/admin/callers", "id=digest", "admin"},
+		{"GET", "/v1/recent", "", "read"},
+		{"GET", "/admin", "", ""},
+	} {
+		s, keysPath, _ := adminServer(t)
+		ctx, hangUp := context.WithCancel(context.Background())
+		p := &goneClient{hangUp: hangUp}
+		guard, err := adminauth.NewGuard(p, []string{adminEmail})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Admin.Guard = guard
+		req := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		s.PublicMux().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK || p.lookups != 1 {
+			t.Errorf("%s: status %d after %d lookups, want 200 after one", tc.path, rec.Code, p.lookups)
+		}
+		if tc.kind == "" {
+			if !strings.Contains(rec.Body.String(), "<b>"+adminEmail+"</b>") {
+				t.Errorf("%s: the page does not name the operator", tc.path)
+			}
+			continue
+		}
+		lines := readLog(t, keysPath)
+		if len(lines) != 1 || lines[0]["kind"] != tc.kind || lines[0]["actor"] != adminEmail {
+			t.Errorf("%s: logged %v, want one %s line by %s", tc.path, lines, tc.kind, adminEmail)
+		}
+	}
+}
+
+// A route registered without the guard has let nobody in, and must not log or
+// show whoever the request claims to be from.
+func TestAnUnguardedHandlerNamesNobody(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/admin/callers", strings.NewReader("id=digest"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-ExeDev-Email", adminEmail)
+	rec := httptest.NewRecorder()
+	s.handleCallerCreate(rec, req)
+
+	if strings.Contains(rec.Body.String(), adminEmail) {
+		t.Error("the page names an operator nobody verified")
+	}
+	if lines := readLog(t, keysPath); len(lines) != 1 || lines[0]["actor"] != noActor {
+		t.Errorf("logged %v, want the actor given as %q", lines, noActor)
+	}
+}
+
 // --- leak checks ------------------------------------------------------------
 
 // The dashboard now shares a listener with the public pages, so the existing
