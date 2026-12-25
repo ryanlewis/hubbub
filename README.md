@@ -769,7 +769,11 @@ apply until a restart).
   as a not-before, floored at 30s. There is no cross-channel fallback — that
   would bypass the permission boundary.
 - **Adapters fit the message to the channel**, truncating with a marker rather
-  than letting the channel reject an over-length body.
+  than letting the channel reject an over-length body. ntfy takes slightly less
+  than the API does: a message of exactly 4096 bytes, or a long one dense with
+  quotes, backslashes or newlines, arrives there with its end cut. The sizes are
+  ntfy's defaults whatever the server is set to: one run with a smaller
+  `message-size-limit` can still refuse, and a larger one is not made use of.
 
 ## Operating it
 
