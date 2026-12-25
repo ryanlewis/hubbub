@@ -78,7 +78,7 @@ flowchart LR
     C -.-> G["Discord<br>(planned)"]
 ```
 
-A request is authenticated, rate-capped, validated, then enqueued into a
+A request is authenticated, validated, rate-capped, then enqueued into a
 per-channel spool. Each channel has exactly one serial delivery worker, so
 per-channel ordering is free and shell-out adapters never race themselves.
 
