@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -63,22 +64,24 @@ func requestFile(t *testing.T, sp *spool, reqID string) string {
 func TestSpoolDirIsMadeAgainForTheNextAlert(t *testing.T) {
 	for _, gone := range []string{"spool/ch", "spool"} {
 		t.Run(gone, func(t *testing.T) {
-			dir := t.TempDir()
-			e, _ := newTestEngine(t, dir)
-			if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.RemoveAll(filepath.Join(dir, gone)); err != nil {
-				t.Fatal(err)
-			}
-			for _, id := range []string{"r_1", "r_2"} {
-				if err := e.Enqueue(note(id), "ch", false); err != nil {
-					t.Fatalf("%s refused: %v", id, err)
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				e, _ := newTestEngine(t, dir)
+				if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+					t.Fatal(err)
 				}
-				if o := waitOutcome(t, dir, id); o != "ok" {
-					t.Errorf("%s settled as %q", id, o)
+				if err := os.RemoveAll(filepath.Join(dir, gone)); err != nil {
+					t.Fatal(err)
 				}
-			}
+				for _, id := range []string{"r_1", "r_2"} {
+					if err := e.Enqueue(note(id), "ch", false); err != nil {
+						t.Fatalf("%s refused: %v", id, err)
+					}
+					if o := waitOutcome(t, dir, id); o != "ok" {
+						t.Errorf("%s settled as %q", id, o)
+					}
+				}
+			})
 		})
 	}
 }
@@ -189,19 +192,21 @@ func TestLoweredCapShrinksTheBacklog(t *testing.T) {
 // With the only other message on its way out, the new one is all there is to
 // evict.
 func TestCapSparesTheNewAlert(t *testing.T) {
-	dir := t.TempDir()
-	opts := testOpts(filepath.Join(dir, "spool"))
-	opts.CapPerChannel = 1
-	e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
-	fa := newHeldAdapter(nil)
-	startHeldSend(t, e, fa, "r_1")
-	if err := e.Enqueue(note("r_2"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	close(fa.release)
-	waitOutcome(t, dir, "r_2")
-	wantOutcomes(t, dir, "r_1", "ok")
-	wantOutcomes(t, dir, "r_2", "ok")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(filepath.Join(dir, "spool"))
+		opts.CapPerChannel = 1
+		e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
+		fa := newHeldAdapter(nil)
+		startHeldSend(t, e, fa, "r_1")
+		if err := e.Enqueue(note("r_2"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		close(fa.release)
+		waitOutcome(t, dir, "r_2")
+		wantOutcomes(t, dir, "r_1", "ok")
+		wantOutcomes(t, dir, "r_2", "ok")
+	})
 }
 
 // A refusal is final, so the message is not sent again. It is not failed either
@@ -233,36 +238,40 @@ func TestRefusedMessageThatCannotBeRemoved(t *testing.T) {
 	}
 
 	t.Run("settled once it is gone", func(t *testing.T) {
-		dir, ch, e, fa := setup(t)
-		wantOutcomes(t, dir, "r_1")
-		if err := os.Chmod(ch, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		waitOutcome(t, dir, "r_1")
-		e.Shutdown(5 * time.Second)
-		wantOutcomes(t, dir, "r_1", "failed: 400")
-		wantOutcomes(t, dir, "r_2", "ok")
-		if want := []string{"r_1", "r_2"}; !slices.Equal(fa.sent(), want) {
-			t.Errorf("sent %v, want %v", fa.sent(), want)
-		}
-		if n := queued(t, dir, "ch"); n != 0 {
-			t.Errorf("%d messages still queued", n)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			dir, ch, e, fa := setup(t)
+			wantOutcomes(t, dir, "r_1")
+			if err := os.Chmod(ch, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			waitOutcome(t, dir, "r_1")
+			e.Shutdown(5 * time.Second)
+			wantOutcomes(t, dir, "r_1", "failed: 400")
+			wantOutcomes(t, dir, "r_2", "ok")
+			if want := []string{"r_1", "r_2"}; !slices.Equal(fa.sent(), want) {
+				t.Errorf("sent %v, want %v", fa.sent(), want)
+			}
+			if n := queued(t, dir, "ch"); n != 0 {
+				t.Errorf("%d messages still queued", n)
+			}
+		})
 	})
 	t.Run("sent again after a restart", func(t *testing.T) {
-		dir, ch, e, _ := setup(t)
-		e.Shutdown(5 * time.Second)
-		wantOutcomes(t, dir, "r_1")
-		if err := os.Chmod(ch, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		next, _ := newTestEngine(t, dir)
-		if err := next.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
-			t.Fatal(err)
-		}
-		waitOutcome(t, dir, "r_1")
-		next.Shutdown(5 * time.Second)
-		wantOutcomes(t, dir, "r_1", "ok")
+		synctest.Test(t, func(t *testing.T) {
+			dir, ch, e, _ := setup(t)
+			e.Shutdown(5 * time.Second)
+			wantOutcomes(t, dir, "r_1")
+			if err := os.Chmod(ch, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			next, _ := newTestEngine(t, dir)
+			if err := next.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+				t.Fatal(err)
+			}
+			waitOutcome(t, dir, "r_1")
+			next.Shutdown(5 * time.Second)
+			wantOutcomes(t, dir, "r_1", "ok")
+		})
 	})
 }
 
@@ -327,54 +336,56 @@ func TestReplacedWorkerSettlesNothing(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	dir := t.TempDir()
-	ch := filepath.Join(dir, "spool", "ch")
-	e, _ := newTestEngine(t, dir)
-	refuse, sending, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	first := &fakeAdapter{fn: func(n notify.Notification) error {
-		if n.RequestID == "r_1" {
-			<-refuse
-			return adapter.Permanent("400")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		ch := filepath.Join(dir, "spool", "ch")
+		e, _ := newTestEngine(t, dir)
+		refuse, sending, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		first := &fakeAdapter{fn: func(n notify.Notification) error {
+			if n.RequestID == "r_1" {
+				<-refuse
+				return adapter.Permanent("400")
+			}
+			close(sending)
+			<-release
+			return nil
+		}}
+		on := func(a adapter.Adapter) []ChannelRuntime {
+			return []ChannelRuntime{{ID: "ch", Enabled: true, Adapter: a}}
 		}
-		close(sending)
-		<-release
-		return nil
-	}}
-	on := func(a adapter.Adapter) []ChannelRuntime {
-		return []ChannelRuntime{{ID: "ch", Enabled: true, Adapter: a}}
-	}
-	if err := e.SetChannels(on(first)); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"r_1", "r_2"} {
-		if err := e.Enqueue(note(id), "ch", false); err != nil {
+		if err := e.SetChannels(on(first)); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.Chmod(ch, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(ch, 0o700) })
-	close(refuse)
-	waitFor(t, sending, "the second send never started")
-	if err := os.Chmod(ch, 0o700); err != nil {
-		t.Fatal(err)
-	}
+		for _, id := range []string{"r_1", "r_2"} {
+			if err := e.Enqueue(note(id), "ch", false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(ch, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(ch, 0o700) })
+		close(refuse)
+		waitFor(t, sending, "the second send never started")
+		if err := os.Chmod(ch, 0o700); err != nil {
+			t.Fatal(err)
+		}
 
-	stopped := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch"}}) })
-	waitUntil(t, e, "the stop", func() bool { return e.retiring["ch"] != nil })
-	second := newHeldAdapter(nil)
-	if err := e.SetChannels(on(second)); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, second.started, "the refused message was never sent again")
-	close(release)
-	waitFor(t, stopped, "the first worker never finished")
-	close(second.release)
-	waitOutcome(t, dir, "r_2")
-	e.Shutdown(5 * time.Second)
-	wantOutcomes(t, dir, "r_1", "ok")
-	wantOutcomes(t, dir, "r_2", "ok")
+		stopped := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch"}}) })
+		waitUntil(t, e, "the stop", func() bool { return e.retiring["ch"] != nil })
+		second := newHeldAdapter(nil)
+		if err := e.SetChannels(on(second)); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, second.started, "the refused message was never sent again")
+		close(release)
+		waitFor(t, stopped, "the first worker never finished")
+		close(second.release)
+		waitOutcome(t, dir, "r_2")
+		e.Shutdown(5 * time.Second)
+		wantOutcomes(t, dir, "r_1", "ok")
+		wantOutcomes(t, dir, "r_2", "ok")
+	})
 }
 
 // Once a channel is disabled its messages are the engine's to settle, and a worker
@@ -405,26 +416,28 @@ func TestRetiredWorkerSettlesNothing(t *testing.T) {
 // The end of one worker must not make the engine lose track of the next, or a
 // shutdown would not wait for the send that one is on.
 func TestRetiringWorkerIsNotForgottenForItsPredecessor(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	first, second := newHeldAdapter(nil), newHeldAdapter(nil)
-	startHeldSend(t, e, first, "r_1")
-	off := []ChannelRuntime{{ID: "ch"}}
-	firstStopped := async(func() { _ = e.SetChannels(off) })
-	waitUntil(t, e, "the first stop", func() bool { return e.retiring["ch"] != nil })
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: second}}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, second.started, "the second send never started")
-	successor := e.workers["ch"]
-	secondStopped := async(func() { _ = e.SetChannels(off) })
-	waitUntil(t, e, "the second stop", func() bool { return e.retiring["ch"] == successor })
-	close(first.release)
-	waitFor(t, firstStopped, "the first worker never finished")
-	waitUntil(t, e, "the second worker staying known", func() bool { return e.retiring["ch"] == successor })
-	close(second.release)
-	waitFor(t, secondStopped, "the second worker never finished")
-	wantOutcomes(t, dir, "r_1", "ok")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		first, second := newHeldAdapter(nil), newHeldAdapter(nil)
+		startHeldSend(t, e, first, "r_1")
+		off := []ChannelRuntime{{ID: "ch"}}
+		firstStopped := async(func() { _ = e.SetChannels(off) })
+		waitUntil(t, e, "the first stop", func() bool { return e.retiring["ch"] != nil })
+		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: second}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, second.started, "the second send never started")
+		successor := e.workers["ch"]
+		secondStopped := async(func() { _ = e.SetChannels(off) })
+		waitUntil(t, e, "the second stop", func() bool { return e.retiring["ch"] == successor })
+		close(first.release)
+		waitFor(t, firstStopped, "the first worker never finished")
+		waitUntil(t, e, "the second worker staying known", func() bool { return e.retiring["ch"] == successor })
+		close(second.release)
+		waitFor(t, secondStopped, "the second worker never finished")
+		wantOutcomes(t, dir, "r_1", "ok")
+	})
 }
 
 // A script that is done can keep the exec adapter waiting for a child it left
@@ -449,16 +462,18 @@ func TestCutOffOutlastsTheSlowestAdapter(t *testing.T) {
 func TestMessageRemovedByHandWhileSendingIsSettled(t *testing.T) {
 	for want, verdict := range map[string]error{"ok": nil, "failed: 400": adapter.Permanent("400")} {
 		t.Run(want, func(t *testing.T) {
-			dir := t.TempDir()
-			e, _ := newTestEngine(t, dir)
-			fa := newHeldAdapter(verdict)
-			startHeldSend(t, e, fa, "r_1")
-			if err := os.RemoveAll(filepath.Join(dir, "spool", "ch")); err != nil {
-				t.Fatal(err)
-			}
-			close(fa.release)
-			e.Shutdown(5 * time.Second)
-			wantOutcomes(t, dir, "r_1", want)
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				e, _ := newTestEngine(t, dir)
+				fa := newHeldAdapter(verdict)
+				startHeldSend(t, e, fa, "r_1")
+				if err := os.RemoveAll(filepath.Join(dir, "spool", "ch")); err != nil {
+					t.Fatal(err)
+				}
+				close(fa.release)
+				e.Shutdown(5 * time.Second)
+				wantOutcomes(t, dir, "r_1", want)
+			})
 		})
 	}
 }
