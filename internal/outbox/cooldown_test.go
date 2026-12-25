@@ -533,9 +533,9 @@ func fixDuring(t *testing.T, sendTakes time.Duration, fix func(e *Engine, old, f
 	return got
 }
 
-func set(t *testing.T, e *Engine, ch ChannelRuntime) {
+func set(t *testing.T, e *Engine, chs ...ChannelRuntime) {
 	t.Helper()
-	if err := e.SetChannels([]ChannelRuntime{ch}); err != nil {
+	if err := e.SetChannels(chs); err != nil {
 		t.Error(err)
 	}
 }

@@ -63,6 +63,31 @@ type Adapter interface {
 	Send(ctx context.Context, n notify.Notification) error
 }
 
+type finalWaitKey struct{}
+
+// WithFinalWait lets the adapter that gets ctx call FinalWait. base is what ends
+// the longer wait early: the attempt's own context cannot, as a context never
+// outlives its parent.
+func WithFinalWait(ctx, base context.Context) context.Context {
+	return context.WithValue(ctx, finalWaitKey{}, base)
+}
+
+// FinalWait is for an adapter that has handed the whole message over and only
+// waits to hear what became of it. Giving up then does not take the message back,
+// it only sends it again. The context it returns ends after wait, or with the
+// attempt if that is later.
+//
+// Where nobody offered the wait it ends with ctx: a direct send has a caller on the
+// line, and its response window is the limit.
+func FinalWait(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
+	base, offered := ctx.Value(finalWaitKey{}).(context.Context)
+	until := time.Now().Add(wait)
+	if ends, ok := ctx.Deadline(); !offered || ctx.Err() != nil || !ok || ends.After(until) {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(base, until)
+}
+
 // Decode fills v from a channel instance's config block. Adapters call it with
 // a pointer to their own config struct, so the config file's format stays the
 // config package's business — an adapter never imports a parser.

@@ -48,6 +48,10 @@ const (
 	smtpImplicitPort   = 465
 
 	defaultRateLimitCooldown = 15 * time.Minute
+
+	// smtpConfirmWait is for a server that scans or relays a message before it
+	// answers. RFC 5321 suggests ten minutes, but the channel's queue waits too.
+	smtpConfirmWait = time.Minute
 )
 
 func init() {
@@ -85,6 +89,7 @@ type smtpAdapter struct {
 	rcpt       []string
 	toHeader   string
 	cooldown   time.Duration
+	confirm    time.Duration // smtpConfirmWait, except in tests
 
 	// tlsConfig overrides what clientTLS derives from host. Unexported and
 	// unset by the factory: it exists so the tests can trust a throwaway CA
@@ -182,6 +187,7 @@ func newSMTP(id string, decode Decode) (*smtpAdapter, error) {
 		rcpt:       rcpt,
 		toHeader:   strings.Join(headers, ", "),
 		cooldown:   cooldown,
+		confirm:    smtpConfirmWait,
 	}
 	if c.Password != "" {
 		user := cmp.Or(c.Username, from.Address)
@@ -219,11 +225,14 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// underneath is what we want anyway.
 	raw := conn
 	defer raw.Close()
-	stop := context.AfterFunc(ctx, func() { raw.Close() })
-	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
+	limit := func(ctx context.Context) (stop func() bool) {
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = raw.SetDeadline(deadline)
+		}
+		return context.AfterFunc(ctx, func() { raw.Close() })
 	}
+	stop := limit(ctx)
+	defer stop()
 
 	if a.mode == tlsImplicit {
 		tconn := tls.Client(conn, a.clientTLS())
@@ -275,6 +284,12 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	if _, err := w.Write(msg); err != nil {
 		return a.classify(ctx, "write body", err)
 	}
+	// From here on the server can have the message, so both limits move. Close still
+	// writes the last few KB and the dot, which share the longer wait.
+	stop()
+	ctx, cancel := FinalWait(ctx, a.confirm)
+	defer cancel()
+	defer limit(ctx)()
 	// Close is where the server's verdict on the message arrives — the 250 for
 	// the whole submission, or the rejection. It is the line that decides
 	// whether this send happened.

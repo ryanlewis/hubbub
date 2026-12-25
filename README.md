@@ -203,7 +203,7 @@ allowed_emails = ["you@example.com"]
 | `queue_ttl` | `6h` | How long an undeliverable message stays queued before it's dropped |
 | `spool_cap_per_channel` | `100` | Pending messages per channel; over cap, the oldest is evicted. After you lower it, a longer backlog shrinks as new alerts arrive |
 | `drain_pace` | `2s` | Gap between sends when draining a backlog |
-| `attempt_timeout` | `10s` | Per-attempt timeout handed to the adapter |
+| `attempt_timeout` | `10s` | Per-attempt timeout handed to the adapter. An email that has been handed over gets up to 60 s more for the mail server to confirm it, and the channel's queue waits meanwhile: a server that takes 40 s for each lets about 85 emails an hour through. If alerts keep coming faster than that, the backlog grows to `spool_cap_per_channel` and the oldest are dropped |
 | `[heartbeat]` | *(absent)* | Dead-man's-switch ping target. Any provider works. Absent logs a startup warning — it is the only thing that notices a dead process, VM or outbound path |
 
 Durations are strings (`"30s"`, `"2.5s"`, `"6h"`), since TOML has no duration
@@ -885,11 +885,14 @@ apply until a restart).
   given its full `attempt_timeout`, up to 30 seconds; when its channel is
   disabled or removed, up to 15 seconds. What the upstream answers is what gets
   recorded. Only a send that outlasts that is cut off, and it is sent again if
-  its channel is still there. Until that send is over a stopping hub goes on
-  accepting alerts: they get the usual `202` with `queued`, and go out after the
-  restart.
+  its channel is still there. The longer wait for a mail server to confirm an
+  email is not part of this, so an email cut off in it may arrive twice. Until
+  that send is over a stopping hub goes on accepting alerts: they get the usual
+  `202` with `queued`, and go out after the restart.
 - **Nothing is dropped without a log line.** Expiry, eviction, corruption and
-  channel removal each write a terminal record with the request id.
+  channel removal each write a terminal record with the request id. Such a line
+  says that hubbub gave the message up, not that it never arrived: an earlier send
+  that was cut off or got no clear answer may have delivered it.
 - **An alert that cannot be queued is tried once.** If the spool cannot be
   written, on a full disk say, the channel gets one direct send within the
   response window and the caller is told how it ended. There is no retry and never
