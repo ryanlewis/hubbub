@@ -70,6 +70,10 @@ type worker struct {
 	direct   []*Direct          // messages that could not be queued, oldest first
 	missing  bool               // the spool directory is gone, and that is logged
 	disowned bool               // the messages are someone else's now; see disown
+
+	// seen is when this worker first saw each message that is queued. Never made from
+	// a date: only what comes straight from the clock measures anything.
+	seen map[string]time.Time
 }
 
 // verdict is the outcome of a message whose file would not unlink.
@@ -101,6 +105,7 @@ func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Option
 		cutOff:    cutOff,
 		done:      make(chan struct{}),
 		stuck:     make(map[string]verdict),
+		seen:      make(map[string]time.Time),
 		hold:      make(map[string]hold),
 	}
 	w.adapter.Store(&adapterHolder{ch.Adapter, ch.Settings})
@@ -346,7 +351,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 		return "", nil, idleWait
 	}
 	w.missing = false
-	w.pruneHoldLocked(names)
+	w.trackLocked(names)
 	w.restoreLocked()
 	wait := idleWait
 	now := time.Now()
@@ -381,10 +386,21 @@ func (w *worker) next() (string, *Item, time.Duration) {
 		// the first of those would otherwise be the only one ever tried, parking the
 		// channel each time. Once is no reason: any limit refuses the first it meets.
 		turn := max(it.Refusals, 1)
-		if now.Sub(it.EnqueuedAt) <= w.opts.TTL {
-			left = max(left, parked)
+		// Flat TTL for every message, test sends included: a per-class exemption
+		// would make test items immortal, since eviction also passes over them
+		// while real traffic is queued.
+		//
+		// By its date, or once this worker has had it for that long. The date alone
+		// would have a message that was dated ahead of the clock tried for as much
+		// longer. Its date is not corrected for that, because it can't be told from a
+		// right one while the clock is behind.
+		if now.Sub(it.EnqueuedAt) > w.opts.TTL || now.Sub(w.seen[name]) > w.opts.TTL {
+			// For process() to settle. Nothing it waits for delays that: not its
+			// not-before, which a TTL lowered since can end ahead of, nor a park, nor
+			// its turn.
+			it.expired, left, turn = true, 0, 1
 		} else {
-			turn = 1 // for process() to expire: neither a park nor its turn delays that
+			left = max(left, parked)
 		}
 		if left > 0 {
 			wait = min(wait, left)
@@ -502,18 +518,26 @@ func (w *worker) settleStuckLocked() {
 	}
 }
 
-// pruneHoldLocked drops held not-befores for items that have left the spool,
-// so the map can't outgrow the queue. Caller holds w.mu.
-func (w *worker) pruneHoldLocked(names []string) {
-	if len(w.hold) == 0 {
-		return
-	}
-	live := make(map[string]struct{}, len(names))
+// trackLocked starts measuring how long this worker has had each message, and
+// forgets what has left the spool, so neither map can outgrow the queue.
+//
+// By name, for everything that is queued: next reads no further than the first
+// message that is due, and one behind a backlog, or one that won't read, would
+// otherwise start its time only when its turn came. A restart starts it again:
+// nothing measured outlives the process. Caller holds w.mu.
+func (w *worker) trackLocked(names []string) {
+	now := time.Now()
+	seen := make(map[string]time.Time, len(names))
 	for _, n := range names {
-		live[n] = struct{}{}
+		at, ok := w.seen[n]
+		if !ok {
+			at = now
+		}
+		seen[n] = at
 	}
+	w.seen = seen
 	for n := range w.hold {
-		if _, ok := live[n]; !ok {
+		if _, ok := seen[n]; !ok {
 			delete(w.hold, n)
 		}
 	}
@@ -526,10 +550,9 @@ func (w *worker) process(name string, it *Item) {
 		w.mu.Unlock()
 	}()
 
-	// Flat TTL for every message, test sends included: a per-class exemption
-	// would make test items immortal, since eviction also passes over them
-	// while real traffic is queued.
-	if time.Since(it.EnqueuedAt) > w.opts.TTL {
+	// As next found it. By the date alone, one that it picked because its time was
+	// up could still be sent.
+	if it.expired {
 		w.finishItem(name, it, Outcome{Channel: w.channelID, Status: "dropped: expired"}, "expired")
 		return
 	}
@@ -650,12 +673,11 @@ func (w *worker) limitedUntil(se *adapter.SendError, now time.Time) (message, ch
 // reschedule caps an item's new not-before at its TTL deadline, records it in
 // memory and persists it, along with the park if the item carries one.
 //
-// The cap keeps the flat TTL enforceable. next() skips any item whose
-// not-before is still in the future, before process() ever reaches the TTL
-// check — so an unbounded Retry-After ("Retry-After: 86400" is a real
-// free-tier answer) would park the message well past its own expiry, holding a
-// spool slot and settling the caller's 202 hours after it was contractually
-// dead. Capped, it wakes at the deadline and drops as expired.
+// next() expires an item at that deadline whatever it is waiting for, so to wait
+// for longer is no use, and an unbounded Retry-After ("Retry-After: 86400" is a
+// real free-tier answer) asks for it. If the clock is set back meanwhile the
+// deadline moves away, and a capped item gets another try when it would have
+// expired, instead of being held until it does.
 //
 // The in-memory copy is what next() honours: a rewrite that fails (spool full,
 // or read-only after a deploy) would otherwise leave a past not-before on disk

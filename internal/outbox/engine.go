@@ -448,6 +448,8 @@ func (e *Engine) expireSpool(id string) {
 			}
 			continue
 		}
+		// By the date alone, unlike a worker: one dated ahead of the clock stays for
+		// as much longer, but nothing is sent from here, so all it costs is the room.
 		if time.Since(it.EnqueuedAt) <= e.opts.TTL {
 			continue
 		}

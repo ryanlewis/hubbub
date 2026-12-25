@@ -58,6 +58,11 @@ func clockForward(t *testing.T, w *worker, d time.Duration) {
 		w.hold[file] = step(h)
 	}
 	w.park = step(w.park)
+	for file, at := range w.seen {
+		if !measured(at) {
+			w.seen[file] = at.Add(-d)
+		}
+	}
 }
 
 // measured reports whether setting the clock leaves at alone.
@@ -70,6 +75,9 @@ func passTime(w *worker, d time.Duration) {
 		w.hold[file] = h
 	}
 	w.park.until = w.park.until.Add(-d)
+	for file, at := range w.seen {
+		w.seen[file] = at.Add(-d)
+	}
 }
 
 // restarted is a new worker on the spool of an earlier one.

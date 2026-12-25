@@ -897,7 +897,9 @@ may read the delivery log, but `recent` is granted by hand in `keys.toml`.
   outage, bounded by `queue_ttl` and `spool_cap_per_channel` (evict-oldest — fresh
   news beats stale news), and drain paced and oldest-first on recovery, apart from
   those still waiting for their next try. Setting the clock back does not make them
-  wait for it to catch up.
+  wait for it to catch up. Nor does it keep them: an alert expires when the clock says
+  that `queue_ttl` has passed, or when its channel has been running for that long with
+  the alert in its queue, whichever is first. A restart begins the second count again.
 - **Retries stay on the same channel.** Timeouts and network errors are retried with
   backoff, and so is a refusal that can pass: a `5xx` from ntfy, a `4xx` from a mail
   server, exit `75` from a script. Any other refusal is final. The service log has the
