@@ -1,8 +1,12 @@
 package adminauth
 
 import (
+	"bytes"
+	"context"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -182,5 +186,86 @@ func TestGuardDistinguishesAnonymousFromRefused(t *testing.T) {
 	}
 	if _, auth, perm := g.Identity(req(map[string]string{headerEmail: "ops@example.com"})); !auth || !perm {
 		t.Errorf("allowed: authenticated=%v permitted=%v, want true/true", auth, perm)
+	}
+}
+
+// What a handler reads is what Protect let through, and nothing else is there.
+func TestProtectHandsOnTheIdentityItVerified(t *testing.T) {
+	sock := fakeTailscaled(t, map[string]string{
+		"100.65.0.1:51000": `{"UserProfile":{"ID":42,"LoginName":"Ops@GitHub"}}`,
+	})
+	for name, tc := range map[string]struct {
+		p Provider
+		r *http.Request
+	}{
+		"tailscale": {newTailscale(sock), tsRequest("100.65.0.1:51000")},
+		"exe-dev":   {exeDev{}, req(map[string]string{headerEmail: "Ops@GitHub", headerUserID: "42"})},
+	} {
+		g, err := NewGuard(tc.p, []string{"ops@github"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id Identity
+		var ok bool
+		h := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { id, ok = FromContext(r.Context()) })
+
+		if h.ServeHTTP(nil, tc.r); ok || id != (Identity{}) {
+			t.Errorf("%s: unguarded, the handler was given %+v, %v", name, id, ok)
+		}
+		// Gone once the guard has let them in.
+		ctx, hangUp := context.WithCancel(context.Background())
+		g.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hangUp()
+			h(w, r)
+		})).ServeHTTP(httptest.NewRecorder(), tc.r.WithContext(ctx))
+		if want := (Identity{Email: "Ops@GitHub", UserID: "42"}); !ok || id != want {
+			t.Errorf("%s: the handler was given %+v, %v; want %+v", name, id, ok, want)
+		}
+	}
+}
+
+// net/http removes the files a large form was parsed into through the request
+// it started with, and a guarded handler gets another.
+func TestProtectLeavesNoFormFilesBehind(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	files := func() int {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	during := 0
+	srv := httptest.NewServer(guard(t, "ops@example.com").Protect(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1); err != nil {
+			t.Error(err)
+		}
+		during = files()
+	})))
+	defer srv.Close()
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("f", "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write(make([]byte, 1<<10))
+	form.Close()
+	r, err := http.NewRequest(http.MethodPost, srv.URL, &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r.Header.Set(headerEmail, "ops@example.com")
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	srv.Close() // waits for the request to be finished with
+	if after := files(); during != 1 || after != 0 {
+		t.Errorf("%d files during the request and %d after, want 1 and 0", during, after)
 	}
 }

@@ -230,14 +230,13 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		return
 	}
 
-	id, _, _ := s.Admin.Guard.Identity(r)
 	v.Nonce = rand.Text()
 	// Not adminLink(r): reaching this render means the guard already let the
 	// visitor through, so asking again could only ever disagree with itself.
 	v.Chrome = chromeView{
 		Nav:     navView{Current: "/admin", Admin: true},
 		Version: Version,
-		Actor:   id.Email,
+		Actor:   actor(r),
 	}
 	if err := s.fillAdminState(v); err != nil {
 		v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
@@ -909,15 +908,27 @@ func placeOf(body []byte, line int) string {
 
 // --- helpers ----------------------------------------------------------------
 
+// noActor stands in for an address on a request the guard has not seen. Every
+// dashboard route is behind it, so this in the log means one was added that is
+// not. A line with no actor would not say so.
+const noActor = "(not verified)"
+
+// actor is the operator the guard let in.
+func actor(r *http.Request) string {
+	if id, ok := adminauth.FromContext(r.Context()); ok {
+		return id.Email
+	}
+	return noActor
+}
+
 // audit records a change and makes it live. Both are unconditional: a change
 // nobody can attribute later is barely better than no change control at all.
 // saved is what the edit wrote, handed to reload so the store can tell this
 // save from a hand edit still being written.
 func (s *Server) audit(r *http.Request, action, target string, reload func(saved []byte), saved []byte) {
-	id, _, _ := s.Admin.Guard.Identity(r)
 	s.Log.Append(dlog.Record{
 		Kind:   "admin",
-		Actor:  id.Email,
+		Actor:  actor(r),
 		Action: action,
 		Detail: target,
 	})
