@@ -80,6 +80,10 @@ type worker struct {
 	// at boot say: whatever a backlog would lose by that before it is corrected, it
 	// must not lose at once. It is their own, or an expired backlog would hold up the
 	// alerts behind it until those expire as well.
+	//
+	// A send puts off the next expiry, though not the other way round. While a good
+	// backlog drains nothing has expired yet, so without that a clock that jumps
+	// ahead for a second between two sends would cost an alert each time.
 	nextSend, nextExpiry time.Time
 }
 
@@ -322,6 +326,9 @@ func (w *worker) run() {
 			} else if cnt, err := w.sp.count(); err == nil && cnt > 0 {
 				// Paced drain: if a backlog remains, trickle rather than storm.
 				w.nextSend = time.Now().Add(w.opts.DrainPace)
+				if w.nextExpiry.Before(w.nextSend) {
+					w.nextExpiry = w.nextSend
+				}
 			}
 			continue
 		}

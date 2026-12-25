@@ -87,7 +87,46 @@ func TestAWrongClockDoesNotDropAWholeQueue(t *testing.T) {
 	})
 }
 
-// Nor do the sends hold up the expiries, when there is always one more to send.
+// A clock that jumps ahead and is set right again before the next send is due.
+func TestAClockThatJumpsBetweenSendsDropsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const queue, jumps, ahead = 50, 5, 8 * time.Hour
+		dir := t.TempDir()
+		opts := testOpts(dir)
+		opts.TTL, opts.DrainPace = 6*time.Hour, 2*time.Second
+		w, _ := newTestWorker(t, dir, &fakeAdapter{}, opts)
+		for i := range queue {
+			if err := w.enqueue(note(fmt.Sprintf("r_%d", i)), false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setClock := func(d time.Duration) {
+			synctest.Wait()
+			for _, id := range requestIDs(t, w.sp) {
+				stepBack(t, w.sp, id, -d)
+			}
+		}
+		run(t, w)
+		for range jumps { // one after each send
+			time.Sleep(400 * time.Millisecond)
+			setClock(ahead)
+			time.Sleep(1200 * time.Millisecond) // long enough for a look at the queue
+			setClock(-ahead)
+			time.Sleep(400 * time.Millisecond)
+		}
+		time.Sleep(queue * opts.DrainPace)
+		synctest.Wait()
+		if n := expiredIn(t, dir); n != 0 {
+			t.Errorf("%d good alerts dropped in %d jumps", n, jumps)
+		}
+		if n := len(readLog(t, dir)); n != queue {
+			t.Errorf("%d of %d alerts settled", n, queue)
+		}
+	})
+}
+
+// Sends put off the expiries, but there may always be one more to send, and the
+// expired alerts must get their turn all the same.
 func TestExpiredAlertsAreSettledBetweenSends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const backlog = 20
@@ -97,17 +136,19 @@ func TestExpiredAlertsAreSettledBetweenSends(t *testing.T) {
 		w, _ := newTestWorker(t, dir, &fakeAdapter{}, opts)
 		expiredBacklog(t, w, backlog)
 		run(t, w)
-		time.Sleep(time.Second) // so that the two paces do not end together
-		for i := range 40 {
+		time.Sleep(time.Second) // so that the first send comes in the middle of a pace
+		for i := range 2 * (backlog + 1) {
 			if err := w.enqueue(note(fmt.Sprintf("r_%d", i)), false); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(time.Second)
-			synctest.Wait()
-			// At 2, 4, 6 seconds and so on, after the first one at the start.
-			if want := min(backlog, 1+(i+2)/2); expiredIn(t, dir) != want {
-				t.Fatalf("%d expired after %d seconds, want %d", expiredIn(t, dir), i+2, want)
-			}
+		}
+		synctest.Wait()
+		if n := expiredIn(t, dir); n != backlog {
+			t.Errorf("%d of %d expired alerts settled while others were sent", n, backlog)
+		}
+		if left, err := w.sp.count(); err != nil || left == 0 {
+			t.Errorf("%d left to send, %v; the sends were to go on throughout", left, err)
 		}
 	})
 }
