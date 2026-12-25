@@ -457,6 +457,9 @@ Authenticate with `Authorization: Bearer <key>`.
 | `tags` | no | Max 16, each max 64 bytes. Control characters stripped |
 | `channels` | no | Narrows delivery to a subset of what the key permits |
 
+The limits are on the text itself, not on how JSON writes it: `\u0416` counts as the
+two bytes of `Ж`.
+
 **Priority is display-only.** It maps to the ntfy priority header and to an
 email subject prefix (`[HIGH]`, `[URGENT]`) plus `Importance`. It never changes
 which channels fire — otherwise a caller could escalate past its own permission
