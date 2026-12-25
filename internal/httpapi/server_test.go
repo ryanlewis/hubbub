@@ -472,3 +472,28 @@ func TestShutdownAnswersWaitingRequests(t *testing.T) {
 		t.Errorf("%d messages spooled (%v), want both", len(files), err)
 	}
 }
+
+// What arrived of a cut-off request can read as a whole one, so the end of the
+// body has to have been seen.
+func TestNotifyRefusesACutOffBody(t *testing.T) {
+	sent := 0
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { sent++ }))
+	defer up.Close()
+	dir := t.TempDir()
+	s := newTestServerWithKeys(t, dir, up.URL, "", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\n")
+
+	const whole = `{"title":"a","message":"b"}`
+	for name, keep := range map[string]int{"inside the object": len(whole) - 5, "after the object": len(whole)} {
+		status, answer := cutOff(t, s.PublicMux(), "/v1/notify", "Authorization: Bearer "+devKey+"\r\nContent-Type: application/json", whole+"   ", keep)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400: %s", name, status, answer)
+		}
+	}
+	queued, err := filepath.Glob(filepath.Join(dir, "spool", "*", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queued) != 0 || sent != 0 {
+		t.Errorf("%d queued and %d sent, want none", len(queued), sent)
+	}
+}

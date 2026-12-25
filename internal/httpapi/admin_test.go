@@ -1,14 +1,20 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
+	"io"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -817,8 +823,8 @@ func (*goneClient) Warning() string        { return "" }
 // still there when the line is written, and it is looked up once.
 func TestAuditNamesAnOperatorWhoHasGone(t *testing.T) {
 	for _, tc := range []struct{ method, path, body, kind string }{
-		{"POST", "/admin/channels/ntfy/toggle", "enable=0", "admin"},
-		{"POST", "/admin/callers", "id=digest", "admin"},
+		{"POST", "/admin/channels/ntfy/toggle", "etag=CHANS&enable=0", "admin"},
+		{"POST", "/admin/callers", "etag=KEYS&id=digest", "admin"},
 		{"GET", "/v1/recent", "", "read"},
 		{"GET", "/admin", "", ""},
 	} {
@@ -830,7 +836,9 @@ func TestAuditNamesAnOperatorWhoHasGone(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.Admin.Guard = guard
-		req := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(tc.body))
+		k, c := etags(t, s)
+		body := strings.NewReplacer("KEYS", k, "CHANS", c).Replace(tc.body)
+		req := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		s.PublicMux().ServeHTTP(rec, req)
@@ -855,7 +863,8 @@ func TestAuditNamesAnOperatorWhoHasGone(t *testing.T) {
 // show whoever the request claims to be from.
 func TestAnUnguardedHandlerNamesNobody(t *testing.T) {
 	s, keysPath, _ := adminServer(t)
-	req := httptest.NewRequest(http.MethodPost, "/admin/callers", strings.NewReader("id=digest"))
+	k, _ := etags(t, s)
+	req := httptest.NewRequest(http.MethodPost, "/admin/callers", strings.NewReader("id=digest&etag="+k))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("X-ExeDev-Email", adminEmail)
 	rec := httptest.NewRecorder()
@@ -866,6 +875,387 @@ func TestAnUnguardedHandlerNamesNobody(t *testing.T) {
 	}
 	if lines := readLog(t, keysPath); len(lines) != 1 || lines[0]["actor"] != noActor {
 		t.Errorf("logged %v, want the actor given as %q", lines, noActor)
+	}
+}
+
+// --- incomplete forms --------------------------------------------------------
+
+// cutOff posts a body over a real connection that promises all of it and stops
+// sending after the first keep bytes.
+func cutOff(t *testing.T, h http.Handler, path, header, body string, keep int) (status int, answer string) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: hub\r\n%s\r\nContent-Length: %d\r\n\r\n%s", path, header, len(body), body[:keep])
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, html.UnescapeString(string(b))
+}
+
+// editPaths is every dashboard action that writes a config file.
+var editPaths = []string{
+	"/admin/channels",
+	"/admin/channels/ntfy/toggle",
+	"/admin/channels/ntfy/settings",
+	"/admin/channels/ntfy/delete",
+	"/admin/callers",
+	"/admin/callers/dev/grants",
+	"/admin/callers/dev/rotate",
+	"/admin/callers/dev/revoke",
+	"/admin/callers/dev/delete",
+}
+
+// editForm holds the fields of every action at once, each a change if it is
+// carried out.
+func editForm(t *testing.T, s *Server, path string) url.Values {
+	t.Helper()
+	k, c := etags(t, s)
+	form := url.Values{
+		"etag": {k}, "confirm": {"1"}, "id": {"digest"}, "type": {"ntfy"}, "enable": {"0"},
+		"prefix": {prefixOf("nh_test_key_0123456789")},
+		"body":   {"type = \"ntfy\"\nenabled = false\ntopic = \"other\"\n"},
+	}
+	if strings.HasPrefix(path, "/admin/channels") {
+		form.Set("etag", c)
+	}
+	return form
+}
+
+func multipartForm(t *testing.T, form url.Values) (contentType, body string) {
+	t.Helper()
+	var b strings.Builder
+	w := multipart.NewWriter(&b)
+	for name := range form {
+		if err := w.WriteField(name, form.Get(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	return w.FormDataContentType(), b.String()
+}
+
+// A form that did not arrive whole is not a form with its fields left empty.
+func TestAnIncompleteFormChangesNothing(t *testing.T) {
+	const plain = "application/x-www-form-urlencoded"
+	for _, path := range editPaths {
+		s, keysPath, chansPath := adminServer(t)
+		// A second key, so that a revoke has something to leave.
+		writeFile(t, keysPath, strings.Replace(read(t, keysPath), `"nh_test_key_0123456789"`, `["nh_test_key_0123456789", "nh_next_key_0123456789"]`, 1))
+		keys, chans := read(t, keysPath), read(t, chansPath)
+		form := editForm(t, s, path)
+		check := func(how string, status int, page string) {
+			t.Helper()
+			if status != http.StatusBadRequest || !strings.Contains(page, "nothing was changed") {
+				t.Errorf("%s, %s: status %d, want a 400 that says nothing was changed", path, how, status)
+			}
+			if !strings.Contains(page, `action="/admin/callers/dev/rotate"`) {
+				t.Errorf("%s, %s: the answer is not a usable dashboard", path, how)
+			}
+			if read(t, keysPath) != keys || read(t, chansPath) != chans {
+				t.Errorf("%s, %s: a config file changed", path, how)
+				writeFile(t, keysPath, keys)
+				writeFile(t, chansPath, chans)
+			}
+			for _, l := range readLog(t, keysPath) {
+				if l["kind"] == "admin" {
+					t.Errorf("%s, %s: logged %v", path, how, l)
+				}
+			}
+		}
+
+		whoami := "X-ExeDev-Email: " + adminEmail + "\r\nContent-Type: "
+		body := form.Encode()
+		status, page := cutOff(t, s.PublicMux(), path, whoami+plain, body, len(body)-1)
+		check("cut off", status, page)
+		status, page = cutOff(t, s.PublicMux(), path, whoami+plain, body, 0)
+		check("cut off at the start", status, page)
+
+		contentType, parts := multipartForm(t, form)
+		status, page = cutOff(t, s.PublicMux(), path, whoami+contentType, parts, len(parts)/2)
+		check("multipart cut off", status, page)
+		// All that was promised, but the last boundary is missing.
+		status, page = cutOff(t, s.PublicMux(), path, whoami+contentType, parts[:len(parts)-6], len(parts)-6)
+		check("multipart without its end", status, page)
+
+		rec := adminPostRaw(s, path, plain, body+"&pad="+strings.Repeat("x", 10<<20))
+		check("too large", rec.Code, html.UnescapeString(rec.Body.String()))
+		rec = adminPostRaw(s, path, plain, body+"&pad=%zz")
+		check("badly encoded", rec.Code, html.UnescapeString(rec.Body.String()))
+
+		// The same form whole is carried out, in either encoding.
+		for contentType, body := range map[string]string{plain: body, contentType: parts} {
+			rec := adminPostRaw(s, path, contentType, body)
+			if rec.Code != http.StatusOK || read(t, keysPath) == keys && read(t, chansPath) == chans {
+				t.Errorf("%s: a whole form was not carried out: %d %s", path, rec.Code, banner(rec))
+			}
+			writeFile(t, keysPath, keys)
+			writeFile(t, chansPath, chans)
+		}
+	}
+}
+
+func adminPostRaw(s *Server, path, contentType, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-ExeDev-Email", adminEmail)
+	rec := httptest.NewRecorder()
+	s.PublicMux().ServeHTTP(rec, req)
+	return rec
+}
+
+// An edit that does not say which version of the file it was made against is
+// answered like one made against an old version.
+func TestAnEditWithoutAnETagIsAConflict(t *testing.T) {
+	for _, path := range editPaths {
+		for _, confirm := range []string{"", "1"} {
+			s, keysPath, chansPath := adminServer(t)
+			keys, chans := read(t, keysPath), read(t, chansPath)
+			form := editForm(t, s, path)
+			form.Set("confirm", confirm)
+			form.Del("etag")
+			rec := adminPost(t, s, path, adminEmail, form)
+			if rec.Code != http.StatusConflict {
+				t.Errorf("%s, confirm=%q: status %d, want 409", path, confirm, rec.Code)
+			}
+			if read(t, keysPath) != keys || read(t, chansPath) != chans {
+				t.Errorf("%s, confirm=%q: a config file changed", path, confirm)
+			}
+		}
+	}
+}
+
+// offered is what a browser would submit for a form on the page, if it is there.
+func offered(page, action string) (form url.Values, ok bool) {
+	_, rest, ok := strings.Cut(page, `<form method="post" action="`+action+`"`)
+	if !ok {
+		return nil, false
+	}
+	body, _, _ := strings.Cut(rest, "</form>")
+	form = url.Values{}
+	for _, m := range hiddenInput.FindAllStringSubmatch(body, -1) {
+		form.Set(m[1], html.UnescapeString(m[2]))
+	}
+	if m := textarea.FindStringSubmatch(body); m != nil {
+		form.Set("body", html.UnescapeString(m[1]))
+	}
+	return form, true
+}
+
+var hiddenInput = regexp.MustCompile(`<input type="hidden" name="([^"]*)" value="([^"]*)">`)
+
+// The two files are edited apart, so trouble with one must not take away the
+// edits of the other: a key has to be revocable, and a channel paused, whatever
+// state the other file is in.
+func TestOneFileInTroubleLeavesTheOtherEditable(t *testing.T) {
+	const twoKeys = "[dev]\nkey = [\"nh_test_key_0123456789\", \"nh_next_key_0123456789\"]\nchannels = [\"ntfy\"]\n"
+	gone := func(t *testing.T, path string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := func(t *testing.T, path string) { writeFile(t, path, "[dev\nkey = \"nh_test_key_0123456789\"\n") }
+
+	type edit struct {
+		page, action string
+		typed        url.Values
+		want         string // in the file afterwards
+	}
+	callerEdits := []edit{
+		{"/admin", "/admin/callers", url.Values{"id": {"digest"}}, "[digest]"},
+		{"/admin", "/admin/callers/dev/rotate", nil, `"nh_next_key_0123456789", "nh_`},
+		{"/admin", "/admin/callers/dev/revoke", nil, `key = ["nh_next_key_0123456789"]`},
+		{"/admin", "/admin/callers/dev/grants", nil, "channels = []"},
+		{"/admin", "/admin/callers/dev/delete", nil, ""},
+	}
+	channelEdits := []edit{
+		{"/admin", "/admin/channels", url.Values{"id": {"phone"}, "type": {"ntfy"}}, "[phone]"},
+		{"/admin", "/admin/channels/ntfy/toggle", nil, "enabled = false"},
+		{"/admin?edit=ntfy", "/admin/channels/ntfy/settings", url.Values{"body": {"type = \"ntfy\"\ntopic = \"other\"\n"}}, `topic = "other"`},
+		{"/admin", "/admin/channels/ntfy/delete", nil, "# Channel instances."},
+	}
+	for _, tc := range []struct {
+		name         string
+		trouble      func(t *testing.T, path string)
+		keysHit      bool
+		says         string
+		edits        []edit
+		mustNotOffer string
+	}{
+		{"channels gone", gone, false, "reading channels", callerEdits, "/admin/channels"},
+		{"channels broken", broken, false, "reading channels", callerEdits, "/admin/channels"},
+		{"keys gone", gone, true, "reading keys", channelEdits, "/admin/callers"},
+		{"keys broken", broken, true, "reading keys", channelEdits, "/admin/callers"},
+	} {
+		for _, e := range tc.edits {
+			s, keysPath, chansPath := adminServer(t)
+			writeFile(t, keysPath, twoKeys)
+			hit, other := chansPath, keysPath
+			if tc.keysHit {
+				hit, other = keysPath, chansPath
+			}
+			tc.trouble(t, hit)
+
+			page := adminGet(t, s, e.page, adminEmail).Body.String()
+			check := func(what, page string) {
+				t.Helper()
+				if strings.Contains(page, `name="etag" value=""`) {
+					t.Errorf("%s: %s, %s has a form without its ETag", tc.name, e.action, what)
+				}
+				if !strings.Contains(page, tc.says) || strings.Contains(page, "nh_test_key_0123456789") {
+					t.Errorf("%s: %s, %s does not say what is wrong, or quotes the file", tc.name, e.action, what)
+				}
+				for _, claim := range []string{"No callers yet", "No channels yet", "No caller can send here yet"} {
+					if tc.keysHit != strings.HasPrefix(claim, "No channels") && strings.Contains(page, claim) {
+						t.Errorf("%s: %s, %s says %q of a file it could not read", tc.name, e.action, what, claim)
+					}
+				}
+			}
+			check("the page", page)
+			// The confirmation aside, one count: of what is in the other file.
+			if n := strings.Count(page, `<span class="count">`); n != 1 {
+				t.Errorf("%s: the page counts %d lists, want one", tc.name, n)
+			}
+			if _, ok := offered(page, tc.mustNotOffer); ok {
+				t.Errorf("%s: the page offers %s", tc.name, tc.mustNotOffer)
+			}
+			form, ok := offered(page, e.action)
+			if !ok {
+				t.Errorf("%s: the page does not offer %s", tc.name, e.action)
+				continue
+			}
+			for name, v := range e.typed {
+				form[name] = v
+			}
+			rec := adminPost(t, s, e.action, adminEmail, form)
+			answer := rec.Body.String()
+			check("the answer", answer)
+			if confirm, ok := offered(answer, e.action); ok && confirm.Get("confirm") == "1" {
+				rec = adminPost(t, s, e.action, adminEmail, confirm)
+				check("the answer to the confirmation", rec.Body.String())
+			}
+			if got := read(t, other); rec.Code != http.StatusOK || !strings.Contains(got, e.want) || strings.Contains(e.action, "delete") && strings.Contains(got, "\n[") {
+				t.Errorf("%s: %s: %d %s, leaving:\n%s", tc.name, e.action, rec.Code, banner(rec), got)
+			}
+			// A refused edit comes back with forms that work, too.
+			form.Set("etag", "stale")
+			check("a refusal", adminPost(t, s, e.action, adminEmail, form).Body.String())
+		}
+	}
+}
+
+// A file that parses and breaks a rule can be shown, though no edit to it is
+// taken until it loads again.
+func TestAChannelsFileThatDoesNotLoadIsShownWithItsError(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	writeFile(t, chansPath, read(t, chansPath)+"\n[other]\ntype = \"ntfy\"\ntopic = \"t\"\ntopik = \"t\"\n")
+	before := read(t, chansPath)
+	page := adminGet(t, s, "/admin", adminEmail).Body.String()
+	if !strings.Contains(page, "reading channels") || !strings.Contains(page, "topik") {
+		t.Error("the page does not say what is wrong with the file")
+	}
+	form, ok := offered(page, "/admin/channels/other/delete")
+	if !ok {
+		t.Fatal("the channel is missing from the page")
+	}
+	form.Set("confirm", "1")
+	if rec := adminPost(t, s, "/admin/channels/other/delete", adminEmail, form); rec.Code != http.StatusBadRequest || read(t, chansPath) != before {
+		t.Errorf("status %d, leaving:\n%s", rec.Code, read(t, chansPath))
+	}
+}
+
+// With keys.toml blank the hub goes on using the callers it had, so the page
+// cannot say that nobody may send.
+func TestABlankKeysFileIsNotNobody(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	writeFile(t, keysPath, "\n")
+	if page := adminGet(t, s, "/admin", adminEmail).Body.String(); strings.Contains(page, "No caller can send here yet") {
+		t.Error("the page says that no caller can send")
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) { b.reads++; return b.Reader.Read(p) }
+
+// Nobody gets a form parsed before they are known to be let in and on the
+// dashboard's own page.
+func TestAFormIsReadOnlyAfterItsSenderIsLetIn(t *testing.T) {
+	for _, path := range editPaths {
+		for _, tc := range []struct {
+			name, email, site string
+			status            int
+		}{
+			{"anonymous", "", "same-origin", http.StatusFound},
+			{"not on the list", "stranger@example.com", "same-origin", http.StatusForbidden},
+			{"from another site", adminEmail, "cross-site", http.StatusForbidden},
+		} {
+			s, _, _ := adminServer(t)
+			body := &countedBody{Reader: strings.NewReader(editForm(t, s, path).Encode())}
+			req := httptest.NewRequest(http.MethodPost, path, body)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("X-ExeDev-Email", tc.email)
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			rec := httptest.NewRecorder()
+			s.PublicMux().ServeHTTP(rec, req)
+			if rec.Code != tc.status || body.reads != 0 {
+				t.Errorf("%s, %s: status %d after %d reads, want %d and none", path, tc.name, rec.Code, body.reads, tc.status)
+			}
+		}
+	}
+}
+
+// A body that is not a form is no more read than one that is cut off, so its
+// fields are missing and not empty.
+func TestABodyThatIsNotAFormChangesNothing(t *testing.T) {
+	for _, path := range editPaths {
+		for _, contentType := range []string{"", "text/plain", "application/json", "multipart/mixed; boundary=x"} {
+			s, keysPath, chansPath := adminServer(t)
+			keys, chans := read(t, keysPath), read(t, chansPath)
+			form := editForm(t, s, path)
+			rec := adminPostRaw(s, path+"?"+form.Encode(), contentType, form.Encode())
+			if rec.Code != http.StatusBadRequest || !strings.Contains(banner(rec), "nothing was changed") {
+				t.Errorf("%s as %q: status %d, want a 400 that says nothing was changed", path, contentType, rec.Code)
+			}
+			if read(t, keysPath) != keys || read(t, chansPath) != chans {
+				t.Errorf("%s as %q: a config file changed", path, contentType)
+			}
+		}
+	}
+	// The one form with no fields.
+	s, _, _ := adminServer(t)
+	if rec := adminPostRaw(s, "/admin/channels/ntfy/test", "application/x-www-form-urlencoded", ""); rec.Code != http.StatusOK {
+		t.Errorf("a test send: status %d", rec.Code)
+	}
+}
+
+func TestToggleNeedsToSayWhichWay(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	before := read(t, chansPath)
+	_, c := etags(t, s)
+	for _, form := range []url.Values{{}, {"enable": {""}}, {"enable": {"true"}}} {
+		form.Set("etag", c)
+		rec := adminPost(t, s, "/admin/channels/ntfy/toggle", adminEmail, form)
+		if rec.Code != http.StatusBadRequest || read(t, chansPath) != before {
+			t.Errorf("%v: status %d, leaving:\n%s", form, rec.Code, read(t, chansPath))
+		}
 	}
 }
 
@@ -1243,6 +1633,11 @@ func TestBlankFileCannotBeEditedWhileTheHubIsStillUsingIt(t *testing.T) {
 			if n := strings.Count(adminGet(t, s, "/admin", adminEmail).Body.String(), banner); n != 1 {
 				t.Errorf("the page says the file is blank %d times, want once", n)
 			}
+			k, c := etags(t, s)
+			tc.form.Set("etag", k)
+			if path == chansPath {
+				tc.form.Set("etag", c)
+			}
 			rec := adminPost(t, s, tc.create, adminEmail, tc.form)
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), banner) {
 				t.Errorf("create on a blank file = %d, want a 400 that says why", rec.Code)
@@ -1270,9 +1665,10 @@ func TestFreshInstallCreatesItsFirstEntries(t *testing.T) {
 	if strings.Contains(adminGet(t, s, "/admin", adminEmail).Body.String(), "is blank on disk") {
 		t.Error("a hub with nothing configured was told its files need restoring")
 	}
+	k, c := etags(t, s)
 	for path, form := range map[string]url.Values{
-		"/admin/channels": {"id": {"phone"}, "type": {"ntfy"}},
-		"/admin/callers":  {"id": {"cron"}},
+		"/admin/channels": {"etag": {c}, "id": {"phone"}, "type": {"ntfy"}},
+		"/admin/callers":  {"etag": {k}, "id": {"cron"}},
 	} {
 		if rec := adminPost(t, s, path, adminEmail, form); rec.Code != http.StatusOK {
 			t.Errorf("%s: %d %s", path, rec.Code, rec.Body.String())
@@ -1287,14 +1683,16 @@ func TestDeletingTheLastEntryIsNotMistakenForABlankFile(t *testing.T) {
 	if err := os.WriteFile(keysPath, []byte("[dev]\nkey = \"nh_test_key_0123456789\"\nchannels = []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rec := adminPost(t, s, "/admin/callers/dev/delete", adminEmail, url.Values{"confirm": {"1"}})
+	k, _ := etags(t, s)
+	rec := adminPost(t, s, "/admin/callers/dev/delete", adminEmail, url.Values{"etag": {k}, "confirm": {"1"}})
 	if rec.Code != http.StatusOK || strings.TrimSpace(read(t, keysPath)) != "" {
 		t.Fatalf("delete: %d, leaving %q", rec.Code, read(t, keysPath))
 	}
 	if strings.Contains(rec.Body.String(), "is blank on disk") {
 		t.Error("the dashboard's own delete was reported as a damaged file")
 	}
-	if rec := adminPost(t, s, "/admin/callers", adminEmail, url.Values{"id": {"next"}}); rec.Code != http.StatusOK {
+	k, _ = etags(t, s)
+	if rec := adminPost(t, s, "/admin/callers", adminEmail, url.Values{"etag": {k}, "id": {"next"}}); rec.Code != http.StatusOK {
 		t.Errorf("creating a caller straight after: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -1303,7 +1701,7 @@ func TestDeleteConfirmationSaysWhatHappensToTheBacklog(t *testing.T) {
 	s, _, chansPath := adminServer(t)
 	const gone, kept = "anything still queued for it is gone", "its spool is kept"
 	ask := func() string {
-		return adminPost(t, s, "/admin/channels/ntfy/delete", adminEmail, url.Values{}).Body.String()
+		return deleteChannel(t, s, "ntfy").Body.String()
 	}
 	if body := ask(); !strings.Contains(body, kept) || strings.Contains(body, gone) {
 		t.Error("deleting the only channel keeps its backlog, but the confirmation does not say so")

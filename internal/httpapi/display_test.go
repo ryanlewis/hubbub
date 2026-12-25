@@ -370,7 +370,7 @@ func TestCredentialsBesideTheirSettingStayHidden(t *testing.T) {
 
 	k, c = etags(t, s)
 	for path, form := range map[string]url.Values{
-		"/admin/channels/x/toggle":  {"etag": {c}},
+		"/admin/channels/x/toggle":  {"etag": {c}, "enable": {"0"}},
 		"/admin/callers/dev/revoke": {"etag": {k}, "prefix": {"nh_next_ke…"}, "confirm": {"1"}},
 	} {
 		if rec := adminPost(t, s, path, adminEmail, form); rec.Code != http.StatusOK || hidden.MatchString(strings.ReplaceAll(rec.Body.String(), "one-t0ken", "")) {
