@@ -144,7 +144,7 @@
             }
           },
           "429": {
-            "description": "Global rate cap reached. Not a 202: a cap has to look like an error so standard retry machinery honours it rather than reading it as success.",
+            "description": "Global rate cap reached, and nothing was queued. Only valid requests count against the cap: a malformed or forbidden one gets its 400 or 403 whether or not the cap is reached. Not a 202: a cap has to look like an error so standard retry machinery honours it rather than reading it as success.",
             "headers": {
               "Retry-After": {
                 "description": "Seconds until the cap window rolls over.",

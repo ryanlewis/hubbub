@@ -198,7 +198,7 @@ allowed_emails = ["you@example.com"]
 | `ops.bind` | *(every interface)* | IP address the ops listener accepts on, such as the host's tailnet address. An address, not a hostname |
 | `[admin]` | *(absent)* | Presence-enabled. Serves the [dashboard](#the-dashboard) on the public listener. `allowed_emails` must name at least one address — there is no "allow everyone" |
 | `admin.allow_exec_channels` | `false` | Lets the dashboard write channels that name a command to run ([`exec`](#exec--a-channel-that-is-just-your-script)). Off, those are configured over SSH |
-| `rate_cap_per_hour` | `60` | Global cap across all keys. Must be ≥ 1 — there is no "unlimited" |
+| `rate_cap_per_hour` | `60` | Global cap across all keys, on requests that pass validation: one answered `400`, `401` or `403` does not count. Must be ≥ 1 — there is no "unlimited" |
 | `response_window` | `2.5s` | How long a request waits on delivery outcomes |
 | `queue_ttl` | `6h` | How long an undeliverable message stays queued before it's dropped |
 | `spool_cap_per_channel` | `100` | Pending messages per channel; over cap, the oldest is evicted. After you lower it, a longer backlog shrinks as new alerts arrive |
@@ -485,7 +485,7 @@ tell delivered from dropped-silently.
 | `202` | `queued` | Accepted, nothing delivered yet. A **promise, not a receipt** |
 | `207` | `partial` | Mixed: some channels `ok`, others `queued`, `failed` or `disabled` |
 | `502` | `failed` | Every selected channel failed permanently |
-| `429` | `rate_capped` | Global cap hit; carries `Retry-After` |
+| `429` | `rate_capped` | A valid request over the global cap. Nothing was queued; carries `Retry-After` |
 | `400` / `401` / `403` | — | Malformed · bad credential · channel not permitted |
 
 ```json
