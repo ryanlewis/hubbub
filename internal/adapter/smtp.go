@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
@@ -287,10 +286,11 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 		se.Undelivered = errors.As(err, &reply) && reply.Code >= 500
 		return se
 	}
-	// A QUIT that fails after the server accepted the message is not a
-	// delivery failure, and reporting one would re-queue a mail already in the
-	// recipient's inbox.
-	_ = c.Quit()
+	// Said, but not waited for: the server has the message, and nothing it does
+	// about the QUIT can change that. c.Quit would hold the outcome back for a
+	// server that is slow to answer, and a direct send whose window closed
+	// meanwhile would be reported as cut off.
+	_ = c.Text.PrintfLine("QUIT")
 	return nil
 }
 
@@ -410,16 +410,10 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 	}
 
 	var msg bytes.Buffer
-	header := func(k, v string) { fmt.Fprintf(&msg, "%s: %s\r\n", k, v) }
+	header := func(k, v string) { writeHeader(&msg, k, v) }
 	header("From", a.fromHeader)
 	header("To", a.toHeader)
-	// QEncoding encodes anything outside printable ASCII, which is also what
-	// makes header injection impossible here: a CR or LF is below 0x20, so a
-	// title carrying one comes out as =0D=0A inside an encoded word instead of
-	// starting a header of the caller's choosing. Titles are already stripped
-	// of control characters at ingest; this is the second lock on the door
-	// that matters most.
-	header("Subject", mime.QEncoding.Encode("utf-8", subjectFor(n)))
+	header("Subject", headerText("Subject", subjectFor(n)))
 	header("Date", sent.Format(time.RFC1123Z))
 	header("Message-ID", a.messageID(n))
 	header("MIME-Version", "1.0")
@@ -437,7 +431,7 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 		header("X-Priority", p.xPriority)
 	}
 	if len(n.Tags) > 0 {
-		header("Keywords", mime.QEncoding.Encode("utf-8", strings.Join(n.Tags, ", ")))
+		header("Keywords", headerText("Keywords", strings.Join(n.Tags, ", ")))
 	}
 	header("Content-Type", `multipart/alternative; boundary="`+mw.Boundary()+`"`)
 	msg.WriteString("\r\n")
@@ -448,6 +442,73 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 	// magnitude under what submission servers accept, so there is no length at
 	// which a valid notification would be refused for size.
 	return msg.Bytes(), nil
+}
+
+// maxHeaderLine is what RFC 2047 allows a line with an encoded word in it. RFC
+// 5322 asks for 78 on the others, and a server may refuse one over 998.
+const maxHeaderLine = 76
+
+// writeHeader folds a field at its spaces. The first word stays beside the name
+// even if it is too long for that line, so that no line holds a name and nothing
+// else.
+func writeHeader(b *bytes.Buffer, name, value string) {
+	b.WriteString(name + ":")
+	used := len(name) + 1
+	for i, word := range strings.Split(value, " ") {
+		if i > 0 && used+1+len(word) > maxHeaderLine {
+			b.WriteString("\r\n")
+			used = 0
+		}
+		b.WriteString(" " + word)
+		used += 1 + len(word)
+	}
+	b.WriteString("\r\n")
+}
+
+// headerText makes a caller's text fit for a header: as it is if a mail reader
+// gets it back that way, and in RFC 2047 encoded words if not. That is anything
+// outside printable ASCII, spaces that folding or trimming would lose, and text
+// that looks like an encoded word itself.
+//
+// It is also what makes header injection impossible here: a title carrying a CR
+// or LF comes out as =0D=0A inside an encoded word instead of starting a header
+// of the caller's choosing. Titles are already stripped of control characters at
+// ingest; this is the second lock on the door that matters most.
+//
+// mime.QEncoding looks only for the first of the three, and does not leave room
+// for the field's name on the first line.
+func headerText(name, s string) string {
+	odd := func(r rune) bool { return r < ' ' || r > '~' }
+	if !strings.ContainsFunc(s, odd) && !strings.Contains(s, "=?") && strings.Join(strings.Fields(s), " ") == s {
+		return s
+	}
+	const start, end = "=?utf-8?q?", "?="
+	var b strings.Builder
+	b.WriteString(start)
+	used := len(name) + 2 + len(start)
+	for _, r := range s {
+		enc := encodeRune(r)
+		if used+len(enc)+len(end) > maxHeaderLine {
+			b.WriteString(end + " " + start)
+			used = 1 + len(start)
+		}
+		b.WriteString(enc)
+		used += len(enc)
+	}
+	b.WriteString(end)
+	return b.String()
+}
+
+// encodeRune leaves only what RFC 2047 allows in every header. Keywords is a list,
+// and a bare comma in an encoded word would end an entry there.
+func encodeRune(r rune) string {
+	switch {
+	case r == ' ':
+		return "_"
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', strings.ContainsRune("!*+-/", r):
+		return string(r)
+	}
+	return strings.ReplaceAll(fmt.Sprintf(" % X", string(r)), " ", "=") // =C3=A9
 }
 
 func writeMIMEPart(mw *multipart.Writer, contentType string, body []byte) error {

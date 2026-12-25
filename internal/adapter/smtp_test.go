@@ -45,6 +45,7 @@ type smtpScript struct {
 	// AUTH, MAIL, RCPT, DATA) plus the pseudo-verb BODY for the reply that
 	// lands after the message's terminating dot, and TEXT for the first line of
 	// the message. smtpDrop and smtpHang are the server's two ways not to answer.
+	// THEN with smtpDrop closes the connection once the message is accepted.
 	replies map[string]string
 	noTLS   bool // don't advertise STARTTLS, to test the downgrade refusal
 	hang    bool // accept and never speak, to test the attempt timeout
@@ -65,6 +66,7 @@ type fakeSMTP struct {
 	mailFrom    string
 	rcptTo      []string
 	data        string
+	quit        bool
 }
 
 func newFakeSMTP(t *testing.T, script smtpScript, serverTLS *tls.Config) *fakeSMTP {
@@ -150,6 +152,12 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 		verb, rest, _ := strings.Cut(strings.TrimRight(line, "\r\n"), " ")
 		verb = strings.ToUpper(verb)
 
+		if verb == "QUIT" {
+			s.mu.Lock()
+			s.quit = true
+			s.mu.Unlock()
+		}
+
 		// DATA is scripted below, because its override has to replace the 354
 		// rather than the final reply.
 		if reply, ok := s.script.replies[verb]; ok && verb != "DATA" {
@@ -229,6 +237,9 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 				continue
 			}
 			say("250 2.0.0 queued")
+			if s.script.replies["THEN"] == smtpDrop {
+				return
+			}
 
 		case "QUIT":
 			say("221 2.0.0 bye")
@@ -689,6 +700,47 @@ func TestSMTPHonoursTheAttemptTimeout(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Errorf("Send took %v to notice a 150ms deadline", elapsed)
+	}
+}
+
+// TestSMTPAcceptedIsDelivered: the 250 after the message is the outcome, so
+// nothing the server does or leaves undone after it can change that or hold it up.
+func TestSMTPAcceptedIsDelivered(t *testing.T) {
+	for name, replies := range map[string]map[string]string{
+		"says goodbye":          nil,
+		"silent at QUIT":        {"QUIT": smtpHang},
+		"dropped at QUIT":       {"QUIT": smtpDrop},
+		"4xx to QUIT":           {"QUIT": "421 4.3.2 shutting down"},
+		"5xx to QUIT":           {"QUIT": "500 5.5.1 what"},
+		"dropped after the 250": {"THEN": smtpDrop},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			serverTLS, clientTLS := selfSignedTLS(t)
+			for mode, srv := range map[string]*fakeSMTP{
+				"plain":    newFakeSMTP(t, smtpScript{replies: replies}, nil),
+				"starttls": newFakeSMTP(t, smtpScript{replies: replies}, serverTLS),
+			} {
+				a := smtpTo(t, srv, "")
+				if mode == "starttls" {
+					a = smtpTLSTo(t, srv, clientTLS, "")
+				}
+				// Only a send that waits for the server gets near this.
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				start := time.Now()
+				if err := a.Send(ctx, mailNote()); err != nil {
+					t.Errorf("%s: %v", mode, err)
+				}
+				if took := time.Since(start); took > 5*time.Second {
+					t.Errorf("%s: took %v", mode, took)
+				}
+				srv.body(t)
+				if !srv.quit && replies["THEN"] == "" {
+					t.Errorf("%s: the server was not sent a QUIT", mode)
+				}
+			}
+		})
 	}
 }
 
