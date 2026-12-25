@@ -196,7 +196,7 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifyNeighbours(src, out, id)
+		return out, tomledit.VerifySetting(src, out, id, "enabled")
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -436,7 +436,7 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifyNeighbours(src, out, id)
+		return out, tomledit.VerifySetting(src, out, id, "channels")
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -474,7 +474,7 @@ func (s *Server) handleCallerRotate(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifyNeighbours(src, out, id)
+		return out, tomledit.VerifySetting(src, out, id, "key")
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -526,7 +526,7 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		return out, tomledit.VerifyNeighbours(src, out, id)
+		return out, tomledit.VerifySetting(src, out, id, "key")
 	}
 
 	if s.preview(w, r, s.Admin.Keys, etag, edit, confirmView{

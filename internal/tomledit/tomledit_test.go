@@ -834,3 +834,111 @@ func TestHeaderOnlyTable(t *testing.T) {
 		t.Errorf("body = %q, want empty", body)
 	}
 }
+
+// TOML lets a multi-line string end in one or two quotes of its own before the
+// closing three, and the scanner has to end the string where the parser does.
+func TestMultilineStringsEndingInQuotes(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"basic, one extra", `["""say "hi"""", """` + "\n]\nenabled = maybe\n" + `"""]`},
+		{"basic, two extra", `["""say ""hi""""", """` + "\n]\nenabled = maybe\n" + `"""]`},
+		{"basic, nothing else in it", `["""""""", """` + "\n]\nenabled = maybe\n" + `"""]`},
+		{"literal, one extra", `['''say 'hi'''', '''` + "\n]\nenabled = maybe\n" + `''']`},
+		{"literal, two extra", `['''say ''hi''''', '''` + "\n]\nenabled = maybe\n" + `''']`},
+		{"inline table", `[{ a = """hi"""", b = """` + "\n}]\nenabled = maybe\n" + `""" }]`},
+		{"escaped quote before the end", `["""hi\"""", """` + "\n]\nenabled = maybe\n" + `"""]`},
+		{"escaped backslash before the end", `["""hi\\"""", """` + "\n]\nenabled = maybe\n" + `"""]`},
+		{"line-ending backslash", "[\"\"\"hi \\\n  there\"\"\"\", \"\"\"\n]\nenabled = maybe\n\"\"\"]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assign := "note = " + tc.value + "\n"
+			src := []byte("[a]\n" + assign + "enabled = false\n\n[b]\ny = 2\n")
+			want := "[a]\n" + assign + "enabled = true\n\n[b]\ny = 2\n"
+			var v map[string]any
+			if _, err := toml.Decode(string(src), &v); err != nil {
+				t.Fatalf("the fixture is not legal TOML: %v", err)
+			}
+
+			body, err := Body(src, "a")
+			if err != nil {
+				t.Fatalf("Body: %v", err)
+			}
+			if ks := KeyLines(body); len(ks) != 2 || string(body[ks[0].Start:ks[0].End]) != assign {
+				t.Errorf("KeyLines = %+v, want note and enabled", ks)
+			}
+			out, err := SetKeyInBlock(src, "a", "enabled", "true")
+			if err != nil {
+				t.Fatalf("SetKeyInBlock: %v", err)
+			}
+			if string(out) != want {
+				t.Errorf("got:\n%s\nwant:\n%s", out, want)
+			}
+		})
+	}
+}
+
+func TestVerifySetting(t *testing.T) {
+	const src = "[a]\nx = 1\ns = \"t\"\n\n[a2]\ny = 2\n"
+	for _, tc := range []struct {
+		name, out string
+		ok        bool
+	}{
+		{"the named setting changed", "[a]\nx = 9\ns = \"t\"\n\n[a2]\ny = 2\n", true},
+		{"the named setting removed", "[a]\ns = \"t\"\n\n[a2]\ny = 2\n", true},
+		{"nothing changed", src, true},
+		{"another setting changed", "[a]\nx = 9\ns = \"u\"\n\n[a2]\ny = 2\n", false},
+		{"another setting removed", "[a]\nx = 9\n\n[a2]\ny = 2\n", false},
+		{"another setting added", "[a]\nx = 9\ns = \"t\"\nz = 1\n\n[a2]\ny = 2\n", false},
+		{"a capitalised setting removed", "[a]\nx = 9\nS = \"t\"\n\n[a2]\ny = 2\n", false},
+		{"another table changed", "[a]\nx = 9\ns = \"t\"\n\n[a2]\ny = 3\n", false},
+		{"the table removed", "[a2]\ny = 2\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := VerifySetting([]byte(src), []byte(tc.out), "a", "x")
+			if tc.ok && err != nil {
+				t.Errorf("a one-setting edit was refused: %v", err)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), "by hand")) {
+				t.Errorf("err = %v, want a refusal that says to edit by hand", err)
+			}
+		})
+	}
+
+	// An absent setting is inserted, which is the same promise.
+	if err := VerifySetting([]byte("[a]\n"), []byte("[a]\nx = 1\n"), "a", "x"); err != nil {
+		t.Errorf("inserting the named setting was refused: %v", err)
+	}
+}
+
+// Every value TOML can hold has to compare equal to itself: one that does not
+// blocks every edit to the rest of the file, and one that panics takes the
+// request down with it.
+func TestUnchangedValuesCompareEqual(t *testing.T) {
+	for _, value := range []string{
+		"[{}]", "[{ n = nan }]", "[[1], [\"a\"]]", "{ a = { b = [1] } }",
+		"nan", "-inf", "1.5", "true", "0x1f",
+		"2026-12-01T00:00:00+01:00", "2026-12-01T00:00:00Z",
+		"2026-12-01T00:00:00", "2026-12-01", "07:32:00",
+	} {
+		src := []byte("[a]\nx = " + value + "\ny = 1\n\n[b]\nz = 1\n")
+		if err := VerifyNeighbours(src, src, "b"); err != nil {
+			t.Errorf("x = %s in another table: %v", value, err)
+		}
+		if err := VerifySetting(src, src, "a", "y"); err != nil {
+			t.Errorf("x = %s in the same table: %v", value, err)
+		}
+	}
+	tables := []byte("[a]\ny = 1\n[[a.x]]\nn = 1\n[[a.x]]\nn = 2\n\n[b]\nz = 1\n")
+	if err := VerifyNeighbours(tables, tables, "b"); err != nil {
+		t.Errorf("array of tables: %v", err)
+	}
+
+	for _, c := range [][2]string{
+		{"nan", "1.0"}, {"1.0", "nan"}, {"1", "1.0"}, {"[{ n = 1 }]", "[{ n = 2 }]"}, {"[{}]", "[{}, {}]"},
+		{"2026-12-01T00:00:00+01:00", "2026-11-30T23:00:00Z"}, {"2026-12-01", "2026-12-02"},
+	} {
+		before, after := []byte("[a]\nx = "+c[0]+"\n\n[b]\n"), []byte("[a]\nx = "+c[1]+"\n\n[b]\n")
+		if err := VerifyNeighbours(before, after, "b"); err == nil {
+			t.Errorf("x = %s became %s unnoticed", c[0], c[1])
+		}
+	}
+}

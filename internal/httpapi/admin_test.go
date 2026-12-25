@@ -1316,3 +1316,47 @@ func TestEditsRefuseToAddASecondSpelling(t *testing.T) {
 		})
 	}
 }
+
+// The setting a one-click edit names is the only thing it changes, whatever text
+// the block's other settings hold.
+func TestOneClickEditsChangeOnlyTheirSetting(t *testing.T) {
+	const note = "note = [\"\"\"say \"hi\"\"\"\", \"\"\"\n]\nenabled = maybe\n\"\"\"]\n"
+	s, _, chansPath := adminServer(t)
+	before := "[x]\ntype = \"ntfy\"\n" + note + "enabled = false\ntopic = \"t\"\n"
+	if err := os.WriteFile(chansPath, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, c := etags(t, s)
+	rec := adminPost(t, s, "/admin/channels/x/toggle", adminEmail, url.Values{"etag": {c}, "enable": {"0"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := read(t, chansPath); got != before {
+		t.Errorf("disabling a disabled channel rewrote it:\n%s", got)
+	}
+}
+
+// The editor does not read a header whose first part is quoted, so it takes the
+// default called `channels` for the grant list. The parser knows better, and the
+// operator has to hear that this edit is one to make by hand.
+func TestOneClickEditThatWouldChangeMoreIsRefused(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	const before = "[dev]\nkey = \"nh_test_key_0123456789\"\nChannels = []\n[\"dev\".defaults]\nchannels = \"t\"\n"
+	if err := os.WriteFile(keysPath, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := etags(t, s)
+	rec := adminPost(t, s, "/admin/callers/dev/grants", adminEmail, url.Values{"etag": {k}, "channel": {"ntfy"}})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", rec.Code)
+	}
+	if page := html.UnescapeString(rec.Body.String()); !strings.Contains(page, "edit the file by hand") {
+		t.Errorf("the refusal does not say what to do instead: %s", page)
+	}
+	if got := read(t, keysPath); got != before {
+		t.Errorf("a refused edit was written:\n%s", got)
+	}
+	if log := readLog(t, keysPath); len(log) != 0 {
+		t.Errorf("a refused edit was logged as done: %v", log)
+	}
+}

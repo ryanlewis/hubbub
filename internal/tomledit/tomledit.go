@@ -21,6 +21,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -103,14 +107,14 @@ func advance(raw []byte, ml mlKind, depth int) (mlKind, int) {
 				i += 2 // an escaped delimiter must not close the string
 			case at(raw, i, `"""`):
 				ml = mlNone
-				i += 3
+				i = skipRun(raw, i)
 			default:
 				i++
 			}
 		case mlLiteral:
 			if at(raw, i, "'''") {
 				ml = mlNone
-				i += 3
+				i = skipRun(raw, i)
 				continue
 			}
 			i++
@@ -150,6 +154,17 @@ func advance(raw []byte, ml mlKind, depth int) (mlKind, int) {
 
 func at(b []byte, i int, s string) bool {
 	return i+len(s) <= len(b) && string(b[i:i+len(s)]) == s
+}
+
+// skipRun consumes a run of the byte at b[i]. A multi-line string may end in
+// quotes of its own (`"""say "hi""""`), so what closes it is the last three of
+// the run, not the first.
+func skipRun(b []byte, i int) int {
+	j := i
+	for j < len(b) && b[j] == b[i] {
+		j++
+	}
+	return j
 }
 
 // skipBasic consumes a single-line basic string starting at the quote in b[i].
@@ -747,65 +762,86 @@ func Verify(src []byte, start, end int, id string) error {
 // Comment loss it cannot see — a comment has no semantics — but "you ate the
 // neighbour" it catches every time.
 func VerifyNeighbours(before, after []byte, id string) error {
-	var b, a map[string]any
+	_, _, err := verifyNeighbours(before, after, id)
+	return err
+}
+
+// VerifySetting checks that an edit changed one setting of one table and
+// nothing else in the file. It is VerifyNeighbours for the edits that name a
+// single setting, where a change to anything else is never what was asked for.
+func VerifySetting(before, after []byte, id, key string) error {
+	b, a, err := verifyNeighbours(before, after, id)
+	if err == nil {
+		bt, _ := b[id].(map[string]any)
+		at, ok := a[id].(map[string]any)
+		if !ok {
+			err = fmt.Errorf("editing %q would remove it", id)
+		} else {
+			err = onlyDiffers(bt, at, key, "setting")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w — nothing was saved; edit the file by hand instead", err)
+	}
+	return nil
+}
+
+// verifyNeighbours is VerifyNeighbours, handing back what it decoded.
+func verifyNeighbours(before, after []byte, id string) (b, a map[string]any, err error) {
 	if _, err := toml.Decode(string(before), &b); err != nil {
-		return fmt.Errorf("original does not parse: %w", err)
+		return nil, nil, fmt.Errorf("original does not parse: %w", err)
 	}
 	if _, err := toml.Decode(string(after), &a); err != nil {
-		return fmt.Errorf("result does not parse: %w", err)
+		return nil, nil, fmt.Errorf("result does not parse: %w", err)
 	}
-	for k, bv := range b {
-		if k == id {
+	return b, a, onlyDiffers(b, a, id, "table")
+}
+
+// onlyDiffers reports the first entry other than name that is not the same in
+// both; what is the word for an entry.
+func onlyDiffers(before, after map[string]any, name, what string) error {
+	for k, bv := range before {
+		if k == name {
 			continue
 		}
-		av, ok := a[k]
+		av, ok := after[k]
 		if !ok {
-			return fmt.Errorf("editing %q would delete the unrelated table %q", id, k)
+			return fmt.Errorf("editing %q would delete the unrelated %s %q", name, what, k)
 		}
 		if !equalAny(bv, av) {
-			return fmt.Errorf("editing %q would change the unrelated table %q", id, k)
+			return fmt.Errorf("editing %q would change the unrelated %s %q", name, what, k)
 		}
 	}
-	for k := range a {
-		if k == id {
+	for k := range after {
+		if k == name {
 			continue
 		}
-		if _, ok := b[k]; !ok {
-			return fmt.Errorf("editing %q would add the unrelated table %q", id, k)
+		if _, ok := before[k]; !ok {
+			return fmt.Errorf("editing %q would add the unrelated %s %q", name, what, k)
 		}
 	}
 	return nil
 }
 
-// equalAny compares decoded TOML values. reflect.DeepEqual would do, but the
-// decoded shape is only ever maps, slices and scalars, and this keeps the
-// comparison explicit about what it is willing to see.
+// equalAny compares decoded TOML values, and has to find every value equal to
+// itself: one that is not blocks each edit to the rest of the file. That rules
+// out reflect.DeepEqual for the whole of it, because of NaN, and == for the
+// rest, because of dates (a time.Time holds a pointer) and arrays of tables.
 func equalAny(x, y any) bool {
 	switch xv := x.(type) {
 	case map[string]any:
 		yv, ok := y.(map[string]any)
-		if !ok || len(xv) != len(yv) {
-			return false
-		}
-		for k, v := range xv {
-			w, ok := yv[k]
-			if !ok || !equalAny(v, w) {
-				return false
-			}
-		}
-		return true
+		return ok && maps.EqualFunc(xv, yv, equalAny)
 	case []any:
 		yv, ok := y.([]any)
-		if !ok || len(xv) != len(yv) {
-			return false
-		}
-		for i := range xv {
-			if !equalAny(xv[i], yv[i]) {
-				return false
-			}
-		}
-		return true
+		return ok && slices.EqualFunc(xv, yv, equalAny)
+	case []map[string]any:
+		yv, ok := y.([]map[string]any)
+		return ok && slices.EqualFunc(xv, yv, func(a, b map[string]any) bool { return equalAny(a, b) })
+	case float64:
+		yv, ok := y.(float64)
+		return ok && (xv == yv || math.IsNaN(xv) && math.IsNaN(yv))
 	default:
-		return x == y
+		return reflect.DeepEqual(x, y)
 	}
 }
