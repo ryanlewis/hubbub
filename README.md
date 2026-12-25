@@ -782,9 +782,10 @@ Notes on how it treats your files, since they hold every credential you have:
   - A setting or a list entry commented out on a line of its own is masked as if
     it were live, and so is quoted text in a comment inside a masked list. If a
     commented-out setting is not valid TOML, say for a note after its value,
-    everything quoted on the line is masked, whatever the setting. Other
-    comments are shown as written, and that includes one after a live setting:
-    in `password = "new" # was "old"`, `old` is shown.
+    the quoted text after its name is masked in most cases, whatever the
+    setting. Other comments are shown as written, and that includes one after a
+    live setting: in `password = "new" # was "old"`, `old` is shown. Do not keep
+    old credentials in comments.
   - A new value you type comes back once, in the confirmation form that applies
     it.
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the

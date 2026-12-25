@@ -292,6 +292,7 @@ channels = [
 # key = "nh_note_key_0123456789abc" revoked in May
 # recent = "me", key = "nh_both_key_0123456789abc"
 # old key = 'nh_open_key_0123456789abc
+# don't use: key = "nh_dont_key_0123456789abc"
 
 [cron]
 key = "nh_cron_key_0123456789abc"
@@ -309,6 +310,10 @@ password = "one-t0ken"
 [y]
 type = "smtp"
 enabled = false
+# bob's password = "bobs-svc-key"
+# don't use: password = "dont-svc-key"
+# password (bob's) = "also-svc-key"
+# if x = 1 it's "fine"
 # to = [
 #   "kept@b.c",
 # ]
@@ -345,8 +350,9 @@ func TestCredentialsBesideTheirSettingStayHidden(t *testing.T) {
 	keyLines := []string{`# "nh_past_ke…",`, `# after "nh_gone_ke…"`, `# "email",`, `#   "nh_tokn_on…", # phone`, `# "nh_lone_ke…",`, `# key = "nh_note_ke…" revoked in May`}
 	check("revoke", adminPost(t, s, "/admin/callers/dev/revoke", adminEmail, url.Values{"etag": {k}, "prefix": {"nh_next_ke…"}}), keyLines...)
 	check("delete caller", adminPost(t, s, "/admin/callers/cron/delete", adminEmail, url.Values{"etag": {k}}), keyLines...)
-	check("delete channel", deleteChannel(t, s, "y"), `username = "••••••••"`, `# username = "••••••••"`, `# enabled = true`, `#   "kept@b.c"`, `host = "mail.example"`)
+	check("delete channel", deleteChannel(t, s, "y"), `username = "••••••••"`, `# username = "••••••••"`, `# enabled = true`, `#   "kept@b.c"`, `# if x = 1 it's "fine"`, `host = "mail.example"`)
 	check("editor", adminGet(t, s, "/admin?edit=x", adminEmail), `username = "••••••••"`, `host = "mail.example"`)
+	check("editor", adminGet(t, s, "/admin?edit=y", adminEmail), `# bob's password = "••••••••"`, `# if x = 1 it's "fine"`)
 	// Moving off the shared value must not bring it back through the user name.
 	body, _ := openEditor(t, s, "x")
 	body = strings.Replace(body, `password = "••••••••"`, `password = "new-one"`, 1)

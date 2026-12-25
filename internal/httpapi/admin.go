@@ -515,8 +515,9 @@ const strayEntry = "a commented-out entry"
 
 var (
 	quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'[^']*'`)
-	// assigned is a comment up to its first `=` that is not in quotes.
-	assigned = regexp.MustCompile(`^(?:"[^"]*"|'[^']*'|[^"'=#])*=`)
+	// assigned is a comment up to its first `=` that is not in quotes. An
+	// apostrophe after a letter opens none: "# bob's password =".
+	assigned = regexp.MustCompile(`^(?:"[^"]*"|[\pL\pN_]'|'[^']*'|[^"'=#])*=`)
 )
 
 // parkedValues reads a comment on a line of its own as a commented-out setting,

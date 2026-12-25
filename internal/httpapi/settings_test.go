@@ -150,6 +150,7 @@ func TestSavingRefusesAMaskItCannotPlace(t *testing.T) {
 		{"an entry commented out in place of another", "tokens = [\n  \"t0ken-one\",\n  # \"t0ken-two\",\n]\n", "tokens = [\n  # \"••••••••\",\n]\n", "tokens: it is not clear"},
 		{"a list swapped for a commented-out one", "tokens = [\n  \"t0ken-one\",\n]\n# tokens = [\n#   \"t0ken-two\",\n# ]\n", "tokens = [\n  \"••••••••\",\n]\n", "tokens: it is not clear"},
 		{"beside a stray commented-out entry", "tokens = [\n  \"t0ken-one\",\n]\n# \"t0ken-two\",\n", "tokens = []\n# \"••••••••\",\n", "a commented-out entry: it is not clear"},
+		{"uncommented where it would be two", "# to = \"one@b.c\", \"two@b.c\"\n", "to = [\"••••••••\"]\n", "to would not keep"},
 		{"in a public setting", "host = \"h\"\n", "host = \"••••••••\"\n", "host was left as"},
 		{"the mask on disk", "password = \"••••••••\"\n", "password = \"••••••••\"\nhost = \"h\"\n", "password holds the mask on disk"},
 	} {
