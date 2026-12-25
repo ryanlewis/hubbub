@@ -447,20 +447,26 @@ func editorPage(src []byte, id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return maskSecrets(body, below)
+	above, err := tomledit.Leading(src, id)
+	if err != nil {
+		return nil, err
+	}
+	// The blank line keeps the two from being read as one list.
+	return maskSecrets(body, slices.Concat(above, []byte("\n"), below))
 }
 
 // maskSecrets replaces the credentials in a channel's settings with a sentinel
 // for display, and touches nothing else, so that text sent back unchanged is the
-// text on disk. below is the comments between the settings and the next header:
-// not shown, but a password parked there still hides a value that repeats it.
+// text on disk. around is the comments directly above the header and those between
+// the settings and the next one: not shown, but a password parked there still
+// hides a value that repeats it.
 // Any further, and an unrelated setting could hide a public one by chance.
-func maskSecrets(body, below []byte) ([]byte, error) {
+func maskSecrets(body, around []byte) ([]byte, error) {
 	values, err := settingValues(body, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
-	parked, err := settingValues(below, channelSettings, 0)
+	parked, err := settingValues(around, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -499,6 +505,7 @@ func sameValues(values, page []settingValue) error {
 type settingValue struct {
 	start, end int
 	block      string // in a whole file
+	above      string // and the block whose header it is a comment directly above
 	name       string // lower case, dotted where it is nested
 	raw        string
 	text       string // decoded
@@ -595,6 +602,9 @@ func settingValues(body []byte, fs fileSettings, skip int) ([]settingValue, erro
 		for _, v := range values {
 			v.start, v.end, v.from, v.to = v.start+t.Start, v.end+t.Start, from, to
 			v.block, v.parked = block, true
+			if skip > 0 && len(t.Above) > 0 {
+				v.above = t.Above[0]
+			}
 			if t.Path == nil && len(name) > 0 { // in a sub-table, whose name counts too
 				v.name = strings.ToLower(strings.Join(name, ".")) + "." + v.name
 				v.secret = v.secret || v.raw != "true" && v.raw != "false" && fs.hides(name, v.text)
@@ -714,16 +724,20 @@ func quotedStretch(comment string, from int, name string) []settingValue {
 }
 
 // hideRepeats hides a public value that repeats a hidden one from the same
-// block: some services take one token as both user name and password.
+// block: some services take one token as both user name and password. A comment
+// directly above a header counts for both of the blocks it stands between.
 func hideRepeats(values, hidden []settingValue) {
 	secrets := map[string]bool{}
 	for _, v := range hidden {
 		if v.secret {
 			secrets[v.block+"\x00"+v.text] = true
+			if v.above != "" {
+				secrets[v.above+"\x00"+v.text] = true
+			}
 		}
 	}
 	for i, v := range values {
-		if v.raw != "true" && v.raw != "false" && secrets[v.block+"\x00"+v.text] {
+		if v.raw != "true" && v.raw != "false" && (secrets[v.block+"\x00"+v.text] || v.above != "" && secrets[v.above+"\x00"+v.text]) {
 			values[i].secret = true
 		}
 	}

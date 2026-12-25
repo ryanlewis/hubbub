@@ -405,6 +405,22 @@ func Body(src []byte, id string) ([]byte, error) {
 	return src[start:end], nil
 }
 
+// Leading returns the comments directly above a table's header, at the top of the
+// file too, where they are not part of its block.
+func Leading(src []byte, id string) ([]byte, error) {
+	start, _, err := BodySpan(src, id)
+	if err != nil {
+		return nil, err
+	}
+	lines := scan(src[:start])
+	h := len(lines) - 1
+	first := h
+	for first > 0 && lines[first-1].kind == kindComment {
+		first--
+	}
+	return src[lines[first].start:lines[h].start], nil
+}
+
 // Trailing returns the comments and blank lines between a table's block and the
 // next header. No edit to the table reaches them, but they can still be about
 // it, which matters for what is shown of it.

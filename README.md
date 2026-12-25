@@ -835,12 +835,17 @@ Notes on how it treats your files, since they hold every credential you have:
   a mask was altered or it is not clear which value it stands for. A block whose
   comments make that unclear from the start is not offered for editing.
 - **A value on disk reaches the browser only if its setting is known to be
-  public.** That goes by name, and is the same in the editor, in the confirmation
-  before a change and in errors: `host`, `topic` or `channels` is shown, and a
+  public.** That goes by name, and is the same in the editor and in the
+  confirmation before a change: `host`, `topic` or `channels` is shown, and a
   setting the dashboard does not know is masked like a password unless it is
   just `true`, `false` or empty. A public value that repeats a masked one in the
-  same block, or in the comments between it and the next header, is masked too.
-  At most the first ten characters of a key are shown. Three things to know:
+  same block, in the comments directly above its header or in those between it
+  and the next header, is masked too; a comment with a blank line between it and
+  the header below counts for the block before only. At most the first ten
+  characters of a key are shown. Four things to know:
+  - An error from loading the file can quote a public setting that the hub could
+    not use, such as `from`, `to` or `tls`, even if its value repeats a masked
+    one.
   - A credential inside a public setting, such as a password in `server` or
     `args`, is not recognised.
   - A setting or a list entry commented out on a line of its own is masked as if
