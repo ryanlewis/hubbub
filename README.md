@@ -794,6 +794,9 @@ Notes on how it treats your files, since they hold every credential you have:
   lines your edit sits between as much as on the changed ones.
 - **A key is shown once, when it is created.** After that only a prefix. Rotate
   rather than recover.
+- **Revoke removes exactly the key you chose.** Where two keys of a caller start
+  alike, the page also says which each is in the file, as in "key 2 of 3 in
+  keys.toml". A commented-out key is not counted.
 - **Credentials render masked** in the settings editor; leave the mask alone to
   keep the value on disk. That holds if you add a comment beside it, move the
   line or comment it out. A save is refused, with the setting or line named, if

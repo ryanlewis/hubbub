@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ func verifiedSpan(src []byte, id string) error {
 // for freeform and destructive edits the last line of defence is showing the
 // operator what is about to change. "-40 +2" on a settings tweak is the shape
 // that makes an accidental documentation deletion obvious.
-func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.File, etag string, edit confedit.Edit, cv confirmView) bool {
+func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.File, etag string, edit confedit.Edit, cv *confirmView) bool {
 	if r.FormValue("confirm") == "1" {
 		return false
 	}
@@ -76,7 +77,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 		cv.Fields = map[string]string{}
 	}
 	cv.Fields["etag"] = etag
-	s.renderAdmin(w, r, &adminView{Confirm: &cv}, http.StatusOK)
+	s.renderAdmin(w, r, &adminView{Confirm: cv}, http.StatusOK)
 	return true
 }
 
@@ -271,7 +272,7 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		return out, tomledit.VerifyNeighbours(src, out, id)
 	}
 
-	if s.preview(w, r, s.Admin.Channels, etag, edit, confirmView{
+	if s.preview(w, r, s.Admin.Channels, etag, edit, &confirmView{
 		Title:  fmt.Sprintf("Save settings for %q?", id),
 		Action: "/admin/channels/" + id + "/settings",
 		Fields: map[string]string{"body": submitted},
@@ -311,7 +312,7 @@ func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
 	if holders := s.callersGranting(id); len(holders) > 0 {
 		warn += fmt.Sprintf(" Still granted to: %s.", strings.Join(holders, ", "))
 	}
-	if s.preview(w, r, s.Admin.Channels, etag, edit, confirmView{
+	if s.preview(w, r, s.Admin.Channels, etag, edit, &confirmView{
 		Title:       title + warn,
 		Action:      "/admin/channels/" + id + "/delete",
 		Destructive: true,
@@ -504,9 +505,15 @@ func (s *Server) handleCallerRotate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	prefix := r.FormValue("prefix")
+	prefix, position := r.FormValue("prefix"), r.FormValue("position")
 	etag := r.FormValue("etag")
 
+	// Which key it is depends on the file, so edit fills in what to call it.
+	var place string
+	confirm := &confirmView{
+		Action:      "/admin/callers/" + id + "/revoke",
+		Destructive: true,
+	}
 	edit := func(src []byte) ([]byte, error) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
@@ -519,25 +526,22 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return nil, fmt.Errorf("no caller called %q", id)
 		}
-		remaining := make([]string, 0, len(c.Keys))
-		found := false
-		for _, k := range c.Keys {
-			if prefixOf(k) == prefix {
-				found = true
-				continue
-			}
-			remaining = append(remaining, k)
-		}
-		if !found {
-			return nil, fmt.Errorf("%q has no key starting %s", id, prefix)
+		chosen, err := chooseKey(c, prefix, position)
+		if err != nil {
+			return nil, err
 		}
 		// A caller with no key at all fails the load, which would take every
 		// other caller down with it. Deleting the caller is the operation
 		// they actually want.
-		if len(remaining) == 0 {
+		if len(c.Keys) == 1 {
 			return nil, fmt.Errorf("that is the only key %q has; delete the caller instead, or rotate first", id)
 		}
-		value := tomlStringArray(remaining)
+		key := s.adminKeys(c)[chosen]
+		place = key.Place
+		confirm.Title = fmt.Sprintf("Revoke key %s from %q? Anything still using it starts getting 401s within seconds.", key.Label(), id)
+		confirm.Fields = map[string]string{"prefix": key.Prefix, "position": strconv.Itoa(key.Position)}
+
+		value := tomlStringArray(slices.Delete(slices.Clone(c.Keys), chosen, chosen+1))
 		out, err := tomledit.SetKeyInBlock(src, id, "key", value)
 		if err != nil {
 			return nil, err
@@ -545,12 +549,7 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 		return out, tomledit.VerifySetting(src, out, id, "key", value)
 	}
 
-	if s.preview(w, r, s.Admin.Keys, etag, edit, confirmView{
-		Title:       fmt.Sprintf("Revoke key %s from %q? Anything still using it starts getting 401s within seconds.", prefix, id),
-		Action:      "/admin/callers/" + id + "/revoke",
-		Fields:      map[string]string{"prefix": prefix},
-		Destructive: true,
-	}) {
+	if s.preview(w, r, s.Admin.Keys, etag, edit, confirm) {
 		return
 	}
 	saved, err := s.apply(s.Admin.Keys, etag, edit)
@@ -559,7 +558,34 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "caller_revoke", id, s.Store.ReloadKeysNow, saved)
-	s.ok(w, r, fmt.Sprintf("Revoked key %s from %q.", prefix, id))
+	// "was", because the list under this notice is already the shorter one.
+	if place != "" {
+		place = " (was " + place + ")"
+	}
+	s.ok(w, r, fmt.Sprintf("Revoked key %s%s from %q.", prefix, place, id))
+}
+
+// chooseKey finds the key a revoke form means, as an index into the caller's
+// keys. The position decides, since a prefix can fit several keys, and the
+// prefix has to agree with it. A form without a position, from a page served
+// before there was one, will do while only one key fits.
+func chooseKey(c *config.Caller, prefix, position string) (int, error) {
+	if position != "" {
+		n, err := strconv.Atoi(position)
+		if err != nil || n < 1 || n > len(c.Keys) || prefixOf(c.Keys[n-1]) != prefix {
+			return 0, fmt.Errorf("key %q of %q is not the one starting %s; reload the dashboard and choose the key again", position, c.ID, prefix)
+		}
+		return n - 1, nil
+	}
+	fits := func(k string) bool { return prefixOf(k) == prefix }
+	first := slices.IndexFunc(c.Keys, fits)
+	if first < 0 {
+		return 0, fmt.Errorf("%q has no key starting %s", c.ID, prefix)
+	}
+	if slices.ContainsFunc(c.Keys[first+1:], fits) {
+		return 0, fmt.Errorf("%q has more than one key starting %s; reload the dashboard and choose the key again", c.ID, prefix)
+	}
+	return first, nil
 }
 
 func (s *Server) handleCallerDelete(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +599,7 @@ func (s *Server) handleCallerDelete(w http.ResponseWriter, r *http.Request) {
 		return tomledit.RemoveBlock(src, id)
 	}
 
-	if s.preview(w, r, s.Admin.Keys, etag, edit, confirmView{
+	if s.preview(w, r, s.Admin.Keys, etag, edit, &confirmView{
 		Title:       fmt.Sprintf("Delete caller %q? Every key it holds stops working immediately.", id),
 		Action:      "/admin/callers/" + id + "/delete",
 		Destructive: true,

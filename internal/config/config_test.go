@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -502,5 +503,19 @@ func TestSettingsFollowTheirOwnChannelOnly(t *testing.T) {
 	}
 	if was[1] == now[1] {
 		t.Error("b's settings did not change")
+	}
+}
+
+// A key stands for one caller and one place in the file, so revoking it leaves
+// no second copy live.
+func TestAKeyMayAppearOnlyOnce(t *testing.T) {
+	const key = `"nh_test_key_0123456789"`
+	for name, src := range map[string]string{
+		"twice in a list": "[dev]\nkey = [" + key + ", " + key + "]\nchannels = []\n",
+		"two callers":     "[dev]\nkey = " + key + "\nchannels = []\n[ops]\nkey = [" + key + "]\nchannels = []\n",
+	} {
+		if _, err := ParseKeys([]byte(src), "keys.toml"); err == nil || !strings.Contains(err.Error(), "key shared by callers") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -246,8 +247,36 @@ type adminCaller struct {
 }
 
 type adminKey struct {
-	Prefix string
-	Full   string // only ever set on the page that just minted it
+	Prefix   string
+	Full     string // only ever set on the page that just minted it
+	Position int    // in the caller's list, from 1; how a form names the key
+	Place    string // Position in words, only where another key looks the same
+}
+
+// Label is what to call the key in a sentence.
+func (k adminKey) Label() string {
+	if k.Place == "" {
+		return k.Prefix
+	}
+	return k.Prefix + " (" + k.Place + ")"
+}
+
+// adminKeys is a caller's keys as the page shows them. Two that start alike are
+// told apart by where they are in the file: more characters would do it too, at
+// the price of putting more of a live credential on screen.
+func (s *Server) adminKeys(c *config.Caller) []adminKey {
+	alike := map[string]int{}
+	for _, k := range c.Keys {
+		alike[prefixOf(k)]++
+	}
+	keys := make([]adminKey, len(c.Keys))
+	for i, k := range c.Keys {
+		keys[i] = adminKey{Prefix: prefixOf(k), Position: i + 1}
+		if alike[keys[i].Prefix] > 1 {
+			keys[i].Place = fmt.Sprintf("key %d of %d in %s", i+1, len(c.Keys), filepath.Base(s.Admin.Keys.Path))
+		}
+	}
+	return keys
 }
 
 type adminGrant struct {
@@ -372,10 +401,7 @@ func (s *Server) fillCallers(v *adminView) error {
 	}
 	live := s.Store.Channels()
 	for _, c := range ring.Callers() {
-		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent}
-		for _, k := range c.Keys {
-			ac.Keys = append(ac.Keys, adminKey{Prefix: prefixOf(k)})
-		}
+		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent, Keys: s.adminKeys(c)}
 		for _, ch := range live.IDs() {
 			g := adminGrant{Channel: ch, Granted: c.Permitted(ch)}
 			if lc, ok := live.Get(ch); ok {
