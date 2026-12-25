@@ -61,7 +61,8 @@ Branch on the HTTP status, not on prose in the body:
 
 The response body carries `result`, `requestId`, and a `channels` map of
 per-channel outcomes (`ok`, `queued`, `disabled`, `failed: <reason>`,
-`dropped: <reason>`). Three kinds of `failed` can come with a `207` as well as a
+`dropped: <reason>`). For an email channel with several addresses, `ok` means at
+least one of them. Three kinds of `failed` can come with a `207` as well as a
 `502`:
 
 - `failed: outcome unknown…` — the message could not be queued, was tried once and

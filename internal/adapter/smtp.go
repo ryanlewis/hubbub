@@ -272,10 +272,9 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	if err := c.Mail(a.fromAddr); err != nil {
 		return a.classify(ctx, "mail from", err)
 	}
-	for _, to := range a.rcpt {
-		if err := c.Rcpt(to); err != nil {
-			return a.classify(ctx, "rcpt to", err)
-		}
+	refused, err := a.recipients(ctx, c)
+	if err != nil {
+		return err
 	}
 	w, err := c.Data()
 	if err != nil {
@@ -307,7 +306,44 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// server that is slow to answer, and a direct send whose window closed
 	// meanwhile would be reported as cut off.
 	_ = c.Text.PrintfLine("QUIT")
+	for _, r := range refused {
+		Missed(ctx, r.addr, r.reason)
+	}
 	return nil
+}
+
+type refusal struct{ addr, reason string }
+
+// recipients names everyone the mail is for, and returns those the server refused.
+// One dead address must not keep an alert from the rest. A refusal that may pass
+// is no exception: the only way to try that address again is to send everyone else
+// a second copy.
+//
+// It is an error if nobody is left. Nobody has the mail then, so if any of the
+// refusals can pass, all of them are tried again.
+func (a *smtpAdapter) recipients(ctx context.Context, c *smtp.Client) ([]refusal, error) {
+	var refused []refusal
+	var worst *SendError
+	for _, to := range a.rcpt {
+		err := c.Rcpt(to)
+		if err == nil {
+			continue
+		}
+		se := a.classify(ctx, "rcpt to", err)
+		var reply *textproto.Error
+		// A 421 is about the connection, which the server is closing.
+		if !errors.As(err, &reply) || reply.Code < 400 || reply.Code == 421 {
+			return nil, se
+		}
+		refused = append(refused, refusal{to, fmt.Sprintf("%d %s", reply.Code, reply.Msg)})
+		if worst == nil || se.Kind > worst.Kind {
+			worst = se
+		}
+	}
+	if len(refused) == len(a.rcpt) {
+		return nil, worst
+	}
+	return refused, nil
 }
 
 func (a *smtpAdapter) clientTLS() *tls.Config {

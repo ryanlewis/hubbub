@@ -17,6 +17,7 @@ type Metrics struct {
 	start      time.Time
 	requests   map[string]uint64    // by outcome
 	deliveries map[[2]string]uint64 // by channel, outcome
+	partial    map[string]uint64    // by channel
 	authFails  uint64
 	// adminChanges is by action; nil until the dashboard is used, so a hub
 	// without one exposes no admin series at all.
@@ -33,6 +34,7 @@ func New() *Metrics {
 		start:      time.Now(),
 		requests:   make(map[string]uint64),
 		deliveries: make(map[[2]string]uint64),
+		partial:    make(map[string]uint64),
 	}
 }
 
@@ -46,6 +48,22 @@ func (m *Metrics) Delivery(channel, outcome string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deliveries[[2]string{channel, outcome}]++
+}
+
+// Channel makes a channel's partial deliveries show from the start. An alert on an
+// increase would miss the first one if its series only appeared with it.
+func (m *Metrics) Channel(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.partial[id] += 0
+}
+
+// PartialDelivery counts a message that was delivered, and so is `ok`, but not to
+// every target of its channel.
+func (m *Metrics) PartialDelivery(channel string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.partial[channel]++
 }
 
 func (m *Metrics) AuthFailure() {
@@ -100,6 +118,10 @@ func (m *Metrics) Render() string {
 	})
 	for _, k := range keys {
 		fmt.Fprintf(&b, "notify_deliveries_total{channel=%q,outcome=%q} %d\n", k[0], k[1], m.deliveries[k])
+	}
+	b.WriteString("# TYPE notify_partial_deliveries_total counter\n")
+	for _, k := range sortedKeys(m.partial) {
+		fmt.Fprintf(&b, "notify_partial_deliveries_total{channel=%q} %d\n", k, m.partial[k])
 	}
 	b.WriteString("# TYPE notify_auth_failures_total counter\n")
 	fmt.Fprintf(&b, "notify_auth_failures_total %d\n", m.authFails)

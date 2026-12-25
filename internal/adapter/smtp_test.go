@@ -46,11 +46,13 @@ type smtpScript struct {
 	// lands after the message's terminating dot, and TEXT for the first line of
 	// the message. smtpDrop and smtpHang are the server's two ways not to answer.
 	// THEN with smtpDrop closes the connection once the message is accepted.
+	// "RCPT <a@b.test>" is the answer for that address alone.
 	replies map[string]string
 	noTLS   bool // don't advertise STARTTLS, to test the downgrade refusal
 	// implicit speaks TLS from the first byte.
 	implicit bool
-	hang     bool // accept and never speak, to test the attempt timeout
+	pace     time.Duration // how long each answer to RCPT takes
+	hang     bool          // accept and never speak, to test the attempt timeout
 	// verdict holds the answer to the message back until it is closed.
 	verdict chan struct{}
 }
@@ -166,7 +168,14 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 
 		// DATA is scripted below, because its override has to replace the 354
 		// rather than the final reply.
-		if reply, ok := s.script.replies[verb]; ok && verb != "DATA" {
+		if verb == "RCPT" {
+			time.Sleep(s.script.pace)
+		}
+		reply, ok := s.script.replies[verb+" "+strings.TrimPrefix(rest, "TO:")]
+		if !ok {
+			reply, ok = s.script.replies[verb]
+		}
+		if ok && verb != "DATA" {
 			say("%s", reply)
 			continue
 		}

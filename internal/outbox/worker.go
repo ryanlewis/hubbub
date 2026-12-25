@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
 	"github.com/ryanlewis/hubbub/internal/dlog"
@@ -584,8 +586,17 @@ func (w *worker) send(ctx context.Context, n notify.Notification) *adapter.SendE
 	w.changed = false
 	a := w.adapter.Load().a
 	w.mu.Unlock()
-	err := a.Send(ctx, n)
+	partial := false
+	err := a.Send(adapter.WithMissed(ctx, func(target, reason string) {
+		partial = true
+		// The only place that names the target. The counter leads here.
+		slog.Warn("delivered, but not to this target", "channel", w.channelID, "requestId", n.RequestID,
+			"target", target, "reason", oneLine(reason))
+	}), n)
 	if err == nil {
+		if partial {
+			w.metrics.PartialDelivery(w.channelID)
+		}
 		return nil
 	}
 	var se *adapter.SendError
@@ -593,6 +604,18 @@ func (w *worker) send(ctx context.Context, n notify.Notification) *adapter.SendE
 		se = adapter.Retryable("%v", err)
 	}
 	return se
+}
+
+// oneLine makes an upstream's words fit for the log: they can hold line breaks,
+// terminal escapes or anything else, at any length.
+func oneLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\ufffd"))
+	return notify.TruncateBytes(s, 200, "…")
 }
 
 // limitedUntil is how long a rate limit holds the message that met it, and the

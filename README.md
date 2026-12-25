@@ -295,6 +295,19 @@ the usual backoff, and holds back only its own message. SMTP has no
 `Retry-After`, and the generic retry backoff tops out at five minutes — which
 against a provider's daily quota is just a busier way to keep being refused.
 
+With several addresses in `to`, `ok` means that the mail server accepted the mail
+for at least one of them. An address it refuses does not get that alert later, not
+even if the refusal was only for now: a second attempt would send everyone else a
+second copy. So a server that turns a first mail away for a few minutes makes that
+address miss it. Only when all are refused is the mail tried again, if any of the
+refusals can pass. Give an address that must not miss an alert a channel of its own.
+There every refusal that can pass is retried.
+
+When the mail went out to the others, each refused address is logged on stderr with
+the server's reason, and named nowhere else. The mail also counts in
+[`notify_partial_deliveries_total`](#operating-it). Without `[ops]` there are no
+metrics, and the log is the only sign.
+
 For iCloud specifically: `password` must be an [app-specific
 password](https://support.apple.com/en-us/102654), `from` must be your iCloud
 address or a verified alias, and if auth fails with credentials you know are
@@ -515,7 +528,8 @@ tell delivered from dropped-silently.
 ```
 
 Branch on the status code first, `result` second. Per-channel values are `ok`,
-`queued`, `disabled`, `failed: <reason>`, or `dropped: <reason>`. `requestId`
+`queued`, `disabled`, `failed: <reason>`, or `dropped: <reason>`. For an email
+channel with several addresses, `ok` means at least one of them. `requestId`
 matches the delivery log, so a caller-side error report can be tied to hubbub's
 own record of what happened.
 
@@ -960,6 +974,7 @@ own windows:
 ```
 notify_requests_total{outcome="delivered"}
 notify_deliveries_total{channel="ntfy",outcome="ok"}
+notify_partial_deliveries_total{channel="email"}
 notify_auth_failures_total
 notify_recent_reads_total{outcome="ok"}
 process_start_time_seconds
@@ -970,6 +985,17 @@ the `recent` grant counts as `notify_recent_reads_total{outcome="forbidden"}`
 rather than an auth failure — that counter is for spotting someone guessing
 credentials, and a dashboard configured with a send-only key is not that. An
 operator refused for the address they used counts the same way.
+
+`notify_partial_deliveries_total` counts emails that some of a channel's addresses
+got and others were refused. Every configured channel has it from the start, at 0,
+so an alert can wait for it to rise. In Prometheus:
+
+```yaml
+- alert: HubbubAddressRefused
+  expr: increase(notify_partial_deliveries_total[1h]) > 0
+```
+
+The address and the reason are in hubbub's own log at that time.
 
 Label values are channel ids and outcomes only — never caller ids or payload
 content.

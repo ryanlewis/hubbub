@@ -142,6 +142,10 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 		return nil
 	}
 
+	for id := range want {
+		e.metrics.Channel(id)
+	}
+
 	var retired []*worker
 	for id, w := range e.workers {
 		if ch, ok := want[id]; !ok || !ch.Enabled {
