@@ -54,8 +54,12 @@ Branch on the HTTP status, not on prose in the body:
 - `401` — missing or unknown key.
 - `403` — a named channel is not permitted for this key.
 - `429` `rate_capped` — global rate cap hit. Honour the `Retry-After` header.
-- `502` `failed` — every selected channel failed permanently. Retrying without
-  changing anything will fail the same way.
+- `502` `failed` — every selected channel failed, and the hub will not try again.
+  Most often, retrying without changing anything fails the same way. If the reason
+  starts with `failed: outcome unknown`, the message could not be queued, was tried
+  once and got no clear answer, or none in time: it may have arrived. Send it again
+  if losing it is worse than sending it twice. `failed: not sent, but may be queued`
+  is rarer: it was not tried, and may still go out later.
 
 The response body carries `result`, `requestId`, and a `channels` map of
 per-channel outcomes (`ok`, `queued`, `disabled`, `failed: <reason>`,

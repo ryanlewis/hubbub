@@ -486,7 +486,7 @@ tell delivered from dropped-silently.
 | `200` | `delivered` | Every selected channel delivered inside the window |
 | `202` | `queued` | Accepted, nothing delivered yet. A **promise, not a receipt** |
 | `207` | `partial` | Mixed: some channels `ok`, others `queued`, `failed` or `disabled` |
-| `502` | `failed` | Every selected channel failed permanently |
+| `502` | `failed` | Every selected channel failed, and hubbub will not try again |
 | `429` | `rate_capped` | A valid request over the global cap. Nothing was queued; carries `Retry-After` |
 | `400` / `401` / `403` | — | Malformed · bad credential · channel not permitted |
 
@@ -507,6 +507,19 @@ A `disabled` channel was never attempted, so it is not a permanent failure: a
 selection that is entirely disabled answers `207`, not `502`. That keeps it a
 visible config nag instead of inviting generic 5xx retry machinery to hammer a
 request that cannot succeed until `channels.toml` is edited.
+
+`failed: outcome unknown…` means that the message may have arrived. hubbub could
+not queue it, tried it once, and got nothing back that settles it: no answer
+before the response window closed, a connection that broke part-way, a `500`,
+`502` or `504` from ntfy or a proxy, or a script that failed with anything but
+exit code `75`. Nothing more will come of it, in the log either. A caller that
+sends it again may deliver it twice, and one that does not may lose it. For an
+alert, send it again. A `failed: …` that says `not queued` without `outcome
+unknown` did not arrive.
+
+`failed: not sent, but may be queued…` is rarer. hubbub did not try it, and cannot
+read the spool to see whether it is queued. If it is, it goes out later and the
+log has its outcome.
 
 A `202` is settled later in the delivery log, not over HTTP — a queued message
 that eventually expires shows up there and in `/metrics`.
@@ -838,9 +851,13 @@ apply until a restart).
   restart.
 - **Nothing is dropped without a log line.** Expiry, eviction, corruption and
   channel removal each write a terminal record with the request id.
-- **An alert that cannot be queued costs only itself.** If the spool cannot be
-  written, on a full disk say, the caller is told and what is already queued
-  stays queued.
+- **An alert that cannot be queued is tried once.** If the spool cannot be
+  written, on a full disk say, the channel gets one direct send within the
+  response window and the caller is told how it ended. There is no retry and never
+  a `202`. It is not sent if the channel is waiting out a rate limit, or is busy
+  until the window closes. A send that has no answer by then is cut off, so a slow
+  channel can take the alert and still be reported as `failed: outcome unknown`.
+  So can one whose connection breaks. What is already queued stays queued.
 - **A channel outage is late delivery, not loss.** Messages queue through the
   outage, bounded by `queueTTL` and `spoolCapPerChannel` (evict-oldest — fresh
   news beats stale news), and drain paced and oldest-first on recovery. Setting

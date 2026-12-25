@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ryanlewis/hubbub/internal/notify"
@@ -139,12 +141,16 @@ func (a *ntfyAdapter) encode(n notify.Notification) ([]byte, error) {
 func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
 	payload, err := a.encode(n)
 	if err != nil {
-		return Permanent("encode: %v", err)
+		return Permanent("encode: %v", err).NotDelivered()
 	}
 
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.server, bytes.NewReader(payload))
 	if err != nil {
-		return Permanent("build request: %v", err)
+		return Permanent("build request: %v", err).NotDelivered()
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if a.token != "" {
@@ -154,9 +160,11 @@ func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
 	resp, err := a.client.Do(req)
 	if err != nil {
 		if errors.Is(err, errRedirected) {
-			return Permanent("ntfy: %v — point server= at the final URL (https, no trailing redirect)", err)
+			return Permanent("ntfy: %v — point server= at the final URL (https, no trailing redirect)", err).NotDelivered()
 		}
-		return Retryable("ntfy: %v", err)
+		se := Retryable("ntfy: %v", err)
+		se.Undelivered = !connected.Load()
+		return se
 	}
 	defer resp.Body.Close()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -166,11 +174,17 @@ func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
 		return nil
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return RateLimited(time.Now().Add(ParseRetryAfter(resp.Header.Get("Retry-After"), 30*time.Second)),
-			"ntfy: 429 rate limited")
+			"ntfy: 429 rate limited").NotDelivered()
 	case resp.StatusCode >= 500:
-		return Retryable("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		se := Retryable("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		// ntfy publishes first and stores second, so its own 500 can follow a
+		// delivery: with a full disk under its cache, each one does. A proxy's 502
+		// or 504 can too. These two say that the message was not taken.
+		se.Undelivered = resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusInsufficientStorage
+		return se
 	default:
-		return Permanent("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return Permanent("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet))).NotDelivered()
 	}
 }
 

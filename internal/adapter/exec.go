@@ -148,7 +148,7 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 		CreatedAt: n.CreatedAt,
 	})
 	if err != nil {
-		return Permanent("exec: encode payload: %v", err)
+		return Permanent("exec: encode payload: %v", err).NotDelivered()
 	}
 
 	cmd := exec.CommandContext(ctx, a.command, a.args...)
@@ -170,7 +170,10 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 	// block on an inherited pipe for as long as a grandchild cares to hold it.
 	cmd.WaitDelay = execWaitDelay
 
+	// What a script did before it failed is its own affair, so only one that never
+	// ran, or that asks to be run again, has certainly not delivered.
 	runErr := cmd.Run()
+	started := cmd.Process != nil
 	reason := execReason(stderr.String())
 
 	if runErr == nil {
@@ -181,14 +184,19 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 	// message spooled. Only the per-attempt deadline is this adapter's to
 	// classify, and a script that ran long is the textbook retryable failure.
 	if ctx.Err() != nil {
-		return Retryable("exec: %s timed out%s", filepath.Base(a.command), withReason(reason))
+		se := Retryable("exec: %s timed out%s", filepath.Base(a.command), withReason(reason))
+		se.Undelivered = !started
+		return se
 	}
 
 	var ee *exec.ExitError
 	if !errors.As(runErr, &ee) {
 		// Never started: not found, not executable, not a directory. All of
-		// them are config errors that retrying for a TTL cannot fix.
-		return Permanent("exec: %v", runErr)
+		// them are config errors that retrying for a TTL cannot fix. Or it is done,
+		// and something it left behind still holds its stderr.
+		se := Permanent("exec: %v", runErr)
+		se.Undelivered = !started
+		return se
 	}
 	code := ee.ExitCode()
 	switch {
@@ -201,7 +209,7 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 		// No rate-limited kind here: an exit code carries no not-before, so
 		// there is nothing to honour and the generic backoff is the honest
 		// answer. A script that knows it is throttled should sleep or exit 75.
-		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", filepath.Base(a.command), code, withReason(reason))
+		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", filepath.Base(a.command), code, withReason(reason)).NotDelivered()
 	default:
 		return Permanent("exec: %s exit %d%s", filepath.Base(a.command), code, withReason(reason))
 	}

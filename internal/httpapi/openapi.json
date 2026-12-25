@@ -168,7 +168,7 @@
             }
           },
           "502": {
-            "description": "Every target channel failed permanently.",
+            "description": "Every target channel failed, and the hub will not try again. A channel that reports `failed: outcome unknown…` may have delivered: the notification could not be queued, was tried once, and got no clear answer, or none before the response window closed. One that reports `failed: not sent, but may be queued…` was not tried, and may still go out later.",
             "content": {
               "application/json": {
                 "schema": {

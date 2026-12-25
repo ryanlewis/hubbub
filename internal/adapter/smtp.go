@@ -198,7 +198,7 @@ func (a *smtpAdapter) Send(ctx context.Context, n notify.Notification) error {
 	if err != nil {
 		// Composition failing is a bug in this adapter, not a bad message:
 		// retrying re-runs the same code over the same bytes forever.
-		return Permanent("smtp: compose: %v", err)
+		return Permanent("smtp: compose: %v", err).NotDelivered()
 	}
 	return a.deliver(ctx, msg)
 }
@@ -209,7 +209,7 @@ func (a *smtpAdapter) Send(ctx context.Context, n notify.Notification) error {
 func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.addr)
 	if err != nil {
-		return Retryable("smtp: dial %s: %v", a.addr, err)
+		return Retryable("smtp: dial %s: %v", a.addr, err).NotDelivered()
 	}
 	// Two mechanisms because they cover different failures: the deadline ends
 	// a server that stops responding mid-conversation, and closing the socket
@@ -248,7 +248,7 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 		// something in the middle, and continuing would put the app password
 		// on the wire in both cases.
 		if ok, _ := c.Extension("STARTTLS"); !ok {
-			return Retryable("smtp: %s does not offer STARTTLS", a.host)
+			return Retryable("smtp: %s does not offer STARTTLS", a.host).NotDelivered()
 		}
 		if err := c.StartTLS(a.clientTLS()); err != nil {
 			return a.classify(ctx, "starttls", err)
@@ -279,7 +279,11 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// the whole submission, or the rejection. It is the line that decides
 	// whether this send happened.
 	if err := w.Close(); err != nil {
-		return a.classify(ctx, "body", err)
+		se := a.classify(ctx, "body", err)
+		// The dot is out. Without a refusal the server can have taken the message.
+		var reply *textproto.Error
+		se.Undelivered = errors.As(err, &reply) && reply.Code >= 400
+		return se
 	}
 	// A QUIT that fails after the server accepted the message is not a
 	// delivery failure, and reporting one would re-queue a mail already in the
@@ -332,7 +336,13 @@ func throttled(msg string) bool {
 // retry, 5xx is a refusal that will be repeated for the same message. Anything
 // that is not a protocol reply at all — a dropped connection, a TLS failure, a
 // deadline — is the network, and the network is retryable.
-func (a *smtpAdapter) classify(ctx context.Context, stage string, err error) error {
+//
+// None of it can have delivered the message, up to the final dot.
+func (a *smtpAdapter) classify(ctx context.Context, stage string, err error) *SendError {
+	return a.kindOf(ctx, stage, err).NotDelivered()
+}
+
+func (a *smtpAdapter) kindOf(ctx context.Context, stage string, err error) *SendError {
 	// A cancelled attempt is not a verdict on the message. The worker discards
 	// it either way; saying retryable keeps it from ever reading as permanent.
 	if ctx.Err() != nil {

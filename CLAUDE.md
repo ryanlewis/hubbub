@@ -74,7 +74,8 @@ unpermitted channel is `403`, not a silent intersection), and an explicit
 `dispatch` de-duplicates targets, registers waiters (`Registry.Add`) **before**
 enqueueing, then waits out `response_window` and reports whatever is known:
 finished attempts concretely, anything still in flight as `queued`. `statusFor`
-maps the per-channel map onto 200/202/207/502.
+maps the per-channel map onto 200/202/207/502. A message that could not be spooled
+(`ErrNotQueued`) gets one `SendDirect` instead, and is never reported as `queued`.
 
 `openapi.json` is embedded and hand-written, but the channel enum, server URL
 and version are injected per request (`openapi.go`) — all three are properties
@@ -116,6 +117,11 @@ spec follows.
   digest) lets go of the park and of what is stored of it; no other reload may.
 - `enqueue` writes first and evicts second, so a failed write drops nothing.
   One alert evicts at most `evictPerAlert`, since its caller is waiting.
+- A `Direct` is one attempt without a file, made by the channel's worker ahead of
+  the queue, one at a time. Only `enqueue` decides that it may happen: when the
+  write failed before the rename, or the final name is confirmed missing after it. The handler reports it, always, so
+  it never gets a terminal line. A rate limit it meets parks the channel in memory
+  only.
 - Retry classification lives in the adapter, not the worker: adapters return
   `adapter.Permanent/Retryable/RateLimited`, and the worker only knows those
   three kinds.
@@ -165,7 +171,9 @@ there is destructive.
 Add `internal/adapter/<type>.go`: an `init()` calling `Register("<type>", …)`, a
 private config struct with `toml` tags decoded via the `Decode` callback,
 validation in the factory, and a `Send` that returns `nil` or one of the three
-`SendError` constructors. Fit-to-channel truncation is the adapter's job
+`SendError` constructors. Add `.NotDelivered()` where the message has certainly not
+arrived; without it, a direct send reports the outcome as unknown, and that is the
+safe mistake. Fit-to-channel truncation is the adapter's job
 (`notify.TruncateBytes`) — ingest caps are deliberately generous. Nothing else
 needs touching: `channels.toml` picks it up by `type`.
 

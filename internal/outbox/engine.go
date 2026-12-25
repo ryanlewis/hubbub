@@ -460,7 +460,7 @@ var ErrNoWorker = errors.New("channel has no running worker")
 
 // Enqueue spools a notification for one channel and wakes its worker.
 // Callers must register a waiter first (Registry.Add) if they intend to
-// wait out the response window.
+// wait out the response window. After ErrNotQueued they may try SendDirect.
 func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error {
 	e.mu.Lock()
 	w, ok := e.workers[channel]
@@ -484,8 +484,7 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 		return ErrNoWorker
 	}
 	err := w.enqueue(n, test)
-	if os.IsNotExist(err) && e.remakeSpool(channel, w) {
-		// Nothing was queued: a write reports no error once it has renamed.
+	if errors.Is(err, ErrNotQueued) && errors.Is(err, os.ErrNotExist) && e.remakeSpool(channel, w) {
 		err = w.enqueue(n, test)
 	}
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strings"
@@ -307,24 +308,45 @@ func (s *Server) dispatch(n notify.Notification, targets []string, test bool) ma
 	// Register the waiter before enqueueing so a fast delivery can't slip
 	// through before we're listening.
 	outcomes := s.Reg.Add(n.RequestID, waiting)
-	enqueued := make([]string, 0, len(waiting))
+	pending := make([]string, 0, len(waiting))
+	fail := func(id string, err error) {
+		s.Reg.Cancel(n.RequestID, []string{id})
+		results[id] = "failed: " + err.Error()
+	}
+	var unqueued []string
 	for _, id := range waiting {
-		if err := s.Engine.Enqueue(n, id, test); err != nil {
-			s.Reg.Cancel(n.RequestID, []string{id})
-			results[id] = "failed: " + err.Error()
-			continue
+		err := s.Engine.Enqueue(n, id, test)
+		switch {
+		case errors.Is(err, outbox.ErrNotQueued):
+			slog.Error("alert not queued; trying one direct send", "channel", id, "requestId", n.RequestID, "err", err)
+			unqueued = append(unqueued, id)
+		case err != nil:
+			fail(id, err)
+		default:
+			pending = append(pending, id)
 		}
-		enqueued = append(enqueued, id)
 	}
 
-	pending := len(enqueued)
 	timer := time.NewTimer(s.Window)
 	defer timer.Stop()
-	for pending > 0 {
+	// With the window, so that a direct send gets all of it and no more.
+	closes := time.Now().Add(s.Window)
+	direct := make(map[string]*outbox.Direct)
+	for _, id := range unqueued {
+		d, err := s.Engine.SendDirect(n, id, closes)
+		if err != nil {
+			fail(id, err)
+			continue
+		}
+		direct[id] = d
+		pending = append(pending, id)
+	}
+
+	for left := len(pending); left > 0; {
 		select {
 		case o := <-outcomes:
 			results[o.Channel] = o.Status
-			pending--
+			left--
 			continue
 		case <-timer.C:
 		case <-s.Engine.Drained():
@@ -332,15 +354,21 @@ func (s *Server) dispatch(n notify.Notification, targets []string, test bool) ma
 			// Sitting out the window could outlast the listener's own drain.
 		}
 		// Window closed: deregister the rest; whatever resolved in the race gets
-		// drained below, the rest settle in the log.
-		s.Reg.Cancel(n.RequestID, enqueued)
+		// drained below, the rest settle in the log. A direct send has no file and
+		// no log line to come, so it ends here.
+		s.Reg.Cancel(n.RequestID, pending)
 		for {
 			select {
 			case o := <-outcomes:
 				results[o.Channel] = o.Status
 			default:
-				for _, id := range enqueued {
-					if _, done := results[id]; !done {
+				for _, id := range pending {
+					if _, done := results[id]; done {
+						continue
+					}
+					if d := direct[id]; d != nil {
+						results[id] = d.GiveUp()
+					} else {
 						results[id] = "queued"
 					}
 				}
