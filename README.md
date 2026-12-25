@@ -758,6 +758,9 @@ Notes on how it treats your files, since they hold every credential you have:
   name would change. The page then says to edit the file by hand.
 - **A concurrent hand-edit wins.** Each page carries a content hash; if the
   file moved underneath you the save is a `409` and your change is not applied.
+  A save that carries no hash gets the same answer.
+- **An incomplete form changes nothing.** If the connection drops partway
+  through sending one, or it is too large to read, the answer is a `400`.
 - **Destructive and freeform edits show a diff first.** Nothing structural can
   detect a lost comment — a comment has no semantics — so you get to see
   `−40 +2` before you agree to it. The diff is masked as well: a bearer key

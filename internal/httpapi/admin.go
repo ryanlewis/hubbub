@@ -123,7 +123,7 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 		return s.Admin.Guard.Protect(h)
 	}
 	mutate := func(h http.HandlerFunc) http.Handler {
-		return s.Admin.Guard.Protect(csrf.Handler(h))
+		return s.Admin.Guard.Protect(csrf.Handler(s.wholeForm(h)))
 	}
 
 	mux.Handle("GET /admin", protect(s.handleAdmin))
@@ -140,6 +140,34 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /admin/callers/{id}/rotate", mutate(s.handleCallerRotate))
 	mux.Handle("POST /admin/callers/{id}/revoke", mutate(s.handleCallerRevoke))
 	mux.Handle("POST /admin/callers/{id}/delete", mutate(s.handleCallerDelete))
+}
+
+// maxFormMemory is what FormValue would allow a multipart form before it goes
+// to disk.
+const maxFormMemory = 32 << 20
+
+// wholeForm parses the form before its handler reads anything from it, and
+// refuses one that did not arrive complete.
+//
+// FormValue would drop that error and answer "" for every field, and some empty
+// fields are a choice: no ticked box on a grants form means no channels. The
+// request's context cannot stand in for the check, as a client that left partway
+// through the body is only noticed by reading it.
+func (s *Server) wholeForm(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// In this order because ParseMultipartForm on its own reports a form that
+		// is not multipart and loses the error from reading it.
+		err := r.ParseForm()
+		if err == nil {
+			err = r.ParseMultipartForm(maxFormMemory)
+		}
+		if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+			// The error stays out of the page: it can quote what was sent.
+			s.fail(w, r, errors.New("the form did not arrive complete, or was too large, so nothing was changed — reload the dashboard and try again"))
+			return
+		}
+		h(w, r)
+	}
 }
 
 // --- view model -------------------------------------------------------------

@@ -71,8 +71,8 @@ type Edit func(src []byte) ([]byte, error)
 // Apply runs an edit under the whole safety pipeline and returns what was
 // written.
 //
-// Pass the ETag the page was rendered from; an empty one skips the check,
-// which is only right for an edit that cannot lose information.
+// Pass the ETag the page was rendered from. An empty one matches no file, so an
+// edit that lost its ETag on the way is a conflict and not a pass.
 func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -81,7 +81,7 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if etag != "" && etag != cur {
+	if etag != cur {
 		return nil, ErrConflict
 	}
 	// Never splice into a file that does not currently parse. The store keeps
@@ -121,7 +121,7 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	// which is a bigger contract than the failure it prevents.
 	if _, latest, err := f.Read(); err != nil {
 		return nil, err
-	} else if etag != "" && latest != cur {
+	} else if latest != cur {
 		return nil, ErrConflict
 	}
 	if err := commit(tmp, f.Path); err != nil {

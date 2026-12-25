@@ -84,7 +84,7 @@ func TestStaleETagIsRefusedAndFileUntouched(t *testing.T) {
 
 func TestEmptyETagSkipsTheCheck(t *testing.T) {
 	f := newFile(t, "a = 1\n")
-	if _, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); err != nil {
+	if _, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
 }
@@ -110,7 +110,7 @@ func TestInvalidResultIsRefusedAndFileUntouched(t *testing.T) {
 // broken, so the dashboard must not splice into rubble.
 func TestBrokenFileOnDiskIsRefusedWithAdvice(t *testing.T) {
 	f := newFile(t, "BAD\n")
-	_, err := f.Apply("", func(src []byte) ([]byte, error) { return append(src, 'x'), nil })
+	_, err := f.Apply(etagOf(t, f), func(src []byte) ([]byte, error) { return append(src, 'x'), nil })
 	if err == nil {
 		t.Fatal("Apply edited a file that does not parse")
 	}
@@ -122,7 +122,7 @@ func TestBrokenFileOnDiskIsRefusedWithAdvice(t *testing.T) {
 func TestEditErrorIsPassedThrough(t *testing.T) {
 	f := newFile(t, "a = 1\n")
 	sentinel := errors.New("no such table")
-	if _, err := f.Apply("", func([]byte) ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
+	if _, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
 		t.Errorf("err = %v, want the edit's own error", err)
 	}
 }
@@ -218,10 +218,10 @@ func TestNoTempFileLeftBehind(t *testing.T) {
 	f := newFile(t, "a = 1\n")
 	dir := filepath.Dir(f.Path)
 
-	if _, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); err != nil {
+	if _, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if _, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("BAD\n"), nil }); err == nil {
+	if _, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return []byte("BAD\n"), nil }); err == nil {
 		t.Fatal("expected a refusal")
 	}
 
@@ -334,11 +334,32 @@ func TestFailedDirectorySyncIsNotAFailedEdit(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0o700) })
 
-	out, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil })
+	out, err := f.Apply(etagOf(t, f), func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil })
 	if err != nil {
 		t.Fatalf("Apply = %v for an edit that is on disk", err)
 	}
 	if got, _ := os.ReadFile(f.Path); string(got) != string(out) || string(got) != "a = 2\n" {
 		t.Errorf("on disk %q, returned %q", got, out)
+	}
+}
+
+func etagOf(t *testing.T, f *File) string {
+	t.Helper()
+	_, etag, err := f.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return etag
+}
+
+func TestApplyWithoutAnETagIsAConflict(t *testing.T) {
+	f := &File{Path: filepath.Join(t.TempDir(), "c.toml"), Validate: func([]byte, string) error { return nil }}
+	for _, content := range []string{"", "a = 1\n"} {
+		if err := os.WriteFile(f.Path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Apply("", func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil }); !errors.Is(err, ErrConflict) {
+			t.Errorf("%q: err = %v, want a conflict", content, err)
+		}
 	}
 }
