@@ -77,12 +77,19 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	// The rename has to land on the file itself. On a link it would put a plain file
+	// in its place, and what the link led to, in a repository say, would go stale
+	// unnoticed.
+	real, err := filepath.EvalSymlinks(f.Path)
+	if err != nil {
+		return nil, err
+	}
 	_, out, err := f.Preview(etag, edit)
 	if err != nil {
 		return nil, err
 	}
 
-	tmp, err := stage(f.Path, out)
+	tmp, err := stage(real, out)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +110,14 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	} else if latest != etag {
 		return nil, ErrConflict
 	}
-	if err := commit(tmp, f.Path); err != nil {
+	// The same goes for a link that was pointed elsewhere, even at a file that reads
+	// the same: the edit would land in one that is no longer in use.
+	if now, err := filepath.EvalSymlinks(f.Path); err != nil {
+		return nil, err
+	} else if now != real {
+		return nil, ErrConflict
+	}
+	if err := commit(tmp, real); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -214,11 +228,18 @@ func syncDir(dir string) error {
 
 // SweepTemps removes leftover temp files from a write this package did not
 // finish. Called at startup: they hold credentials, and nothing else will ever
-// notice them.
+// notice them. They lie beside the real file; the directory of a link to it is swept
+// too, as that is where they once went.
 func SweepTemps(paths ...string) (removed []string) {
-	seen := map[string]bool{}
+	var dirs []string
 	for _, p := range paths {
-		dir := filepath.Dir(p)
+		dirs = append(dirs, filepath.Dir(p))
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			dirs = append(dirs, filepath.Dir(real))
+		}
+	}
+	seen := map[string]bool{}
+	for _, dir := range dirs {
 		if seen[dir] {
 			continue
 		}
