@@ -90,9 +90,17 @@ func (s *spool) sweepTemp() {
 
 // put writes the item under a temp name, flushes it, then renames it into
 // place. Returns the name it got.
+//
+// ErrNotQueued means that it failed before the rename. No message had that name
+// before, as a request id is used once, so there is none now either. After an error
+// from the rename itself that is not certain.
 func (s *spool) put(it *Item) (string, error) {
 	name := fileName(it)
-	return name, s.write(name, it)
+	tmp, err := s.stage(name, it)
+	if err != nil {
+		return name, fmt.Errorf("%w: %w", ErrNotQueued, err)
+	}
+	return name, s.commit(tmp, name)
 }
 
 // rewrite persists updated attempt state under the SAME name, keeping the
@@ -107,10 +115,14 @@ func (s *spool) rewrite(name string, it *Item) error {
 	if _, err := os.Lstat(filepath.Join(s.dir, name)); os.IsNotExist(err) {
 		return err
 	}
-	return s.write(name, it)
+	tmp, err := s.stage(name, it)
+	if err != nil {
+		return err
+	}
+	return s.commit(tmp, name)
 }
 
-// write is the durable write both paths share.
+// stage and commit are the durable write both paths share.
 //
 // The syncs are what make a 202 mean "spooled" rather than "probably spooled".
 // Rename is atomic but not durable: after a power loss the directory entry can
@@ -118,18 +130,22 @@ func (s *spool) rewrite(name string, it *Item) error {
 // item that the next drain scan reads as corrupt and drops — for a message the
 // caller was already promised. Same two syncs, and the same reasoning, as the
 // config writes in internal/confedit.
-func (s *spool) write(name string, it *Item) error {
+func (s *spool) stage(name string, it *Item) (tmp string, err error) {
 	data, err := json.Marshal(it)
 	if err != nil {
-		return err
+		return "", err
 	}
-	tmp := filepath.Join(s.dir, name+tempSuffix)
+	tmp = filepath.Join(s.dir, name+tempSuffix)
 	if err := writeSync(tmp, data); err != nil {
 		// A temp file from a failed write is invisible to list(), which filters
 		// on .json, so nothing would ever clean it up.
 		os.Remove(tmp)
-		return err
+		return "", err
 	}
+	return tmp, nil
+}
+
+func (s *spool) commit(tmp, name string) error {
 	if err := os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
 		os.Remove(tmp)
 		return err

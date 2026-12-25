@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -63,6 +64,7 @@ type worker struct {
 	park     hold               // what the whole channel is waiting for
 	changed  bool               // the settings changed since the send began
 	restored bool               // park has been read back from the spool
+	direct   []*Direct          // messages that could not be queued, oldest first
 	missing  bool               // the spool directory is gone, and that is logged
 	disowned bool               // the messages are someone else's now; see disown
 }
@@ -216,12 +218,29 @@ func (w *worker) enqueue(n notify.Notification, test bool) error {
 		NotBefore:    now,
 		Test:         test,
 	})
+	if err != nil && !errors.Is(err, ErrNotQueued) {
+		err = w.renameFailed(name, err)
+	}
 	if err != nil {
 		return err
 	}
 	w.evictLocked(name)
 	w.kick()
 	return nil
+}
+
+// renameFailed looks at what became of a rename that reported err. Only a message that is
+// certain not to be in the spool may be sent another way, or it could go out twice.
+func (w *worker) renameFailed(name string, err error) error {
+	_, inSpool := w.sp.load(name)
+	switch {
+	case inSpool == nil:
+		slog.Warn("spool write reported an error, but the message is queued", "channel", w.channelID, "file", name, "err", err)
+		return nil
+	case os.IsNotExist(inSpool):
+		return fmt.Errorf("%w: %w", ErrNotQueued, err)
+	}
+	return fmt.Errorf("not sent, but may be queued: %w; nor can it be read back: %w", err, inSpool)
 }
 
 // evictLocked brings the spool down towards the cap, sparing the item just added.
@@ -263,6 +282,7 @@ func (w *worker) evictLocked(added string) {
 
 func (w *worker) run() {
 	defer close(w.done)
+	defer w.failDirect()
 	defer func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -274,25 +294,30 @@ func (w *worker) run() {
 	// Checked before the first look at the spool, not only after: next() settles
 	// what it finds corrupt, and a worker that Enqueue starts after Shutdown has
 	// nobody waiting for it to get that into the log.
+	//
+	// A direct send has a caller waiting, so it goes ahead of the queue, but only
+	// one at a time: a queued message never waits for more than one of them.
+	var paced time.Time
 	for w.ctx.Err() == nil {
-		name, it, wait := w.next()
-		if it == nil {
-			select {
-			case <-w.ctx.Done():
-				return
-			case <-w.wake:
-			case <-time.After(wait):
+		w.sendDirect()
+		wait := time.Until(paced)
+		if wait <= 0 {
+			var name string
+			var it *Item
+			if name, it, wait = w.next(); it != nil {
+				w.process(name, it)
+				// Paced drain: if a backlog remains, trickle rather than storm.
+				if cnt, err := w.sp.count(); err == nil && cnt > 0 {
+					paced = time.Now().Add(w.opts.DrainPace)
+				}
+				continue
 			}
-			continue
 		}
-		w.process(name, it)
-		// Paced drain: if a backlog remains, trickle rather than storm.
-		if cnt, err := w.sp.count(); err == nil && cnt > 0 {
-			select {
-			case <-w.ctx.Done():
-				return
-			case <-time.After(w.opts.DrainPace):
-			}
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-w.wake:
+		case <-time.After(wait):
 		}
 	}
 }
@@ -319,18 +344,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	}
 	w.missing = false
 	w.pruneHoldLocked(names)
-	if !w.restored {
-		// The first send must not go out ahead of a park found further on. A file
-		// that won't read may hold one, so look again until all of them do.
-		w.restored = true
-		for _, name := range names {
-			if it, err := w.sp.load(name); err == nil {
-				w.holdLocked(name, it)
-			} else if !errors.Is(err, errCorrupt) {
-				w.restored = false
-			}
-		}
-	}
+	w.restoreLocked()
 	wait := idleWait
 	now := time.Now()
 	parked := w.park.left(now)
@@ -385,6 +399,27 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	}
 	w.inFlight = pick
 	return pick, pickIt, 0
+}
+
+// restoreLocked takes up what an earlier run left waiting, before the first send:
+// that must not go out ahead of a park found further on. A file that won't read may
+// hold one, so it looks again until all of them do. Caller holds w.mu.
+func (w *worker) restoreLocked() {
+	if w.restored {
+		return
+	}
+	names, err := w.sp.list()
+	if err != nil {
+		return // next logs it
+	}
+	w.restored = true
+	for _, name := range names {
+		if it, err := w.sp.load(name); err == nil {
+			w.holdLocked(name, it)
+		} else if !errors.Is(err, errCorrupt) {
+			w.restored = false
+		}
+	}
 }
 
 // holdLocked is what a message waits for. w.hold wins: the rewrite that persisted
@@ -502,22 +537,13 @@ func (w *worker) process(name string, it *Item) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	w.mu.Lock()
-	w.changed = false
-	a := w.adapter.Load().a
-	w.mu.Unlock()
 	attemptCtx, cancel := context.WithTimeout(w.sendCtx, w.opts.AttemptTimeout)
-	err := a.Send(attemptCtx, it.Notification)
+	se := w.send(attemptCtx, it.Notification)
 	cancel()
 
-	if err == nil {
+	if se == nil {
 		w.finishItem(name, it, Outcome{Channel: w.channelID, Status: "ok", OK: true}, "ok")
 		return
-	}
-
-	var se *adapter.SendError
-	if !errors.As(err, &se) {
-		se = adapter.Retryable("%v", err)
 	}
 	// An attempt that was cut off is not a verdict on the message: leave it
 	// spooled untouched for the next worker. Its channel's spool may also have
@@ -535,26 +561,10 @@ func (w *worker) process(name string, it *Item) {
 		w.finishItem(name, it, Outcome{Channel: w.channelID, Status: "failed: " + se.Reason}, "failed")
 
 	case adapter.KindRateLimited:
-		// Terminal per attempt: never sleep a caller's window away. The
-		// not-before honours Retry-After across requests, floored — a
-		// "Retry-After: 0" or a date already past (a few seconds of clock skew
-		// is enough) would otherwise re-fire at DrainPace against the server
-		// that just throttled us.
-		//
-		// The limit is on the channel, not on this message, so everything waits:
-		// any other send would only press on it. No longer than the TTL, or a
-		// server could stop the channel for good.
+		// Terminal per attempt: never sleep a caller's window away.
 		it.Attempts++
 		it.Refusals++
-		now := time.Now()
-		it.NotBefore = se.NotBefore
-		if floor := now.Add(rateLimitFloor); it.NotBefore.Before(floor) {
-			it.NotBefore = floor
-		}
-		it.ParkedUntil = it.NotBefore
-		if limit := now.Add(w.opts.TTL); it.ParkedUntil.After(limit) {
-			it.ParkedUntil = limit
-		}
+		it.NotBefore, it.ParkedUntil = w.limitedUntil(se, time.Now())
 		w.reschedule(name, it)
 		slog.Warn("rate limited", "channel", w.channelID, "parkedUntil", it.ParkedUntil, "reason", se.Reason)
 		w.metrics.Delivery(w.channelID, "rate_limited")
@@ -566,6 +576,45 @@ func (w *worker) process(name string, it *Item) {
 		w.reschedule(name, it)
 		w.metrics.Delivery(w.channelID, "retry")
 	}
+}
+
+// send makes one attempt with the channel as it is configured now.
+func (w *worker) send(ctx context.Context, n notify.Notification) *adapter.SendError {
+	w.mu.Lock()
+	w.changed = false
+	a := w.adapter.Load().a
+	w.mu.Unlock()
+	err := a.Send(ctx, n)
+	if err == nil {
+		return nil
+	}
+	var se *adapter.SendError
+	if !errors.As(err, &se) {
+		se = adapter.Retryable("%v", err)
+	}
+	return se
+}
+
+// limitedUntil is how long a rate limit holds the message that met it, and the
+// channel.
+//
+// The not-before honours Retry-After across requests, floored — a "Retry-After: 0"
+// or a date already past (a few seconds of clock skew is enough) would otherwise
+// re-fire at DrainPace against the server that just throttled us.
+//
+// The limit is on the channel, not on the message, so everything waits: any other
+// send would only press on it. No longer than the TTL, or a server could stop the
+// channel for good.
+func (w *worker) limitedUntil(se *adapter.SendError, now time.Time) (message, channel time.Time) {
+	message = se.NotBefore
+	if floor := now.Add(rateLimitFloor); message.Before(floor) {
+		message = floor
+	}
+	channel = message
+	if limit := now.Add(w.opts.TTL); channel.After(limit) {
+		channel = limit
+	}
+	return message, channel
 }
 
 // reschedule caps an item's new not-before at its TTL deadline, records it in

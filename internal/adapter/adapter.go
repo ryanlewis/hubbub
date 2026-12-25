@@ -30,6 +30,17 @@ type SendError struct {
 	Kind      Kind
 	NotBefore time.Time // only for KindRateLimited
 	Reason    string
+	// Undelivered is set if the message has certainly not arrived. It is no part
+	// of whether to retry. It is for a caller who has to decide that: a connection
+	// that breaks after the message went out says nothing about the message. So
+	// left out, it means "can have arrived", for a Permanent too.
+	Undelivered bool
+}
+
+// NotDelivered sets Undelivered.
+func (e *SendError) NotDelivered() *SendError {
+	e.Undelivered = true
+	return e
 }
 
 func (e *SendError) Error() string { return e.Reason }

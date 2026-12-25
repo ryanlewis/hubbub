@@ -3,6 +3,7 @@ package outbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -93,7 +94,7 @@ func TestRemovedChannelDoesNotGetItsSpoolDirBack(t *testing.T) {
 	if err := e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := stale.enqueue(note("r_1"), false); !os.IsNotExist(err) {
+	if err := stale.enqueue(note("r_1"), false); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("err = %v, want the directory to be missing", err)
 	}
 	if e.remakeSpool("ch", stale) {

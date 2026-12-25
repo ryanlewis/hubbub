@@ -54,12 +54,24 @@ Branch on the HTTP status, not on prose in the body:
 - `401` — missing or unknown key.
 - `403` — a named channel is not permitted for this key.
 - `429` `rate_capped` — global rate cap hit. Honour the `Retry-After` header.
-- `502` `failed` — every selected channel failed permanently. Retrying without
-  changing anything will fail the same way.
+- `502` `failed` — every selected channel failed, and the hub will not try again.
+  The per-channel map says why. Most often it is a refusal, such as
+  `failed: smtp: rcpt to: 550 …`, and retrying without changing anything fails the
+  same way. The exceptions are below.
 
 The response body carries `result`, `requestId`, and a `channels` map of
 per-channel outcomes (`ok`, `queued`, `disabled`, `failed: <reason>`,
-`dropped: <reason>`).
+`dropped: <reason>`). Three kinds of `failed` can come with a `207` as well as a
+`502`:
+
+- `failed: outcome unknown…` — the message could not be queued, was tried once and
+  got no clear answer, or none in time. It may have arrived. Send it again if
+  losing it is worse than sending it twice.
+- `not queued` in the reason, without `outcome unknown` — it did not arrive. Send
+  it again, unless the reason is a refusal that will not change; later, if the
+  channel is waiting out a rate limit.
+- `failed: not sent, but may be queued…` — rare. It was not tried, and may still go
+  out later.
 
 Delivery is at-least-once: a caller that times out and retries may double-send.
 The cost of a duplicate is a second phone buzz; the cost of a lost alert is

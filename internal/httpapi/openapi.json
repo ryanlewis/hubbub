@@ -168,7 +168,7 @@
             }
           },
           "502": {
-            "description": "Every target channel failed permanently.",
+            "description": "Every target channel failed, and the hub will not try again. `channels` says why, and whether to send it again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -475,7 +475,7 @@
             "description": "Per-channel outcome, keyed by channel id.",
             "additionalProperties": {
               "type": "string",
-              "description": "`ok`, `queued`, `disabled`, or a `failed: …` / `dropped: …` reason."
+              "description": "`ok`, `queued`, `disabled`, or a `failed: …` / `dropped: …` reason. `failed: outcome unknown…` may have arrived: the notification could not be queued, was tried once, and got no clear answer, or none before the response window closed. A `failed: …` that says `not queued` without `outcome unknown` did not arrive: send it again, unless the reason is a refusal that will not change, and later if the channel is waiting out a rate limit. `failed: not sent, but may be queued…` was not tried, and may still go out later."
             }
           }
         }

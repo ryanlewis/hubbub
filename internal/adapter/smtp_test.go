@@ -35,10 +35,16 @@ import (
 
 // --- a fake submission server ------------------------------------------------
 
+const (
+	smtpDrop = "DROP" // close the connection
+	smtpHang = "HANG" // say nothing more
+)
+
 type smtpScript struct {
 	// replies overrides the answer to a command verb, keyed by verb (EHLO,
 	// AUTH, MAIL, RCPT, DATA) plus the pseudo-verb BODY for the reply that
-	// lands after the message's terminating dot.
+	// lands after the message's terminating dot, and TEXT for the first line of
+	// the message. smtpDrop and smtpHang are the server's two ways not to answer.
 	replies map[string]string
 	noTLS   bool // don't advertise STARTTLS, to test the downgrade refusal
 	hang    bool // accept and never speak, to test the attempt timeout
@@ -123,6 +129,13 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 	br := bufio.NewReader(conn)
 	bw := bufio.NewWriter(conn)
 	say := func(format string, a ...any) {
+		if len(a) == 1 && a[0] == smtpHang {
+			io.Copy(io.Discard, br)
+		}
+		if len(a) == 1 && (a[0] == smtpHang || a[0] == smtpDrop) {
+			conn.Close()
+			return
+		}
 		fmt.Fprintf(bw, format+"\r\n", a...)
 		bw.Flush()
 	}
@@ -196,7 +209,7 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			var body strings.Builder
 			for {
 				l, err := br.ReadString('\n')
-				if err != nil {
+				if err != nil || s.script.replies["TEXT"] == smtpDrop {
 					return
 				}
 				if l == ".\r\n" || l == ".\n" {

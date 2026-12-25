@@ -149,6 +149,8 @@ func refusing(retryAfter time.Duration, ids ...string) *fakeAdapter {
 
 func wantCalls(t *testing.T, fa *fakeAdapter, want ...string) {
 	t.Helper()
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
 	if !slices.Equal(fa.calls, want) {
 		t.Errorf("tried %v, want %v", fa.calls, want)
 	}
