@@ -298,7 +298,7 @@ func TestTTLExpiryDropsWithLogLine(t *testing.T) {
 
 	// Pre-spool an item already past its TTL.
 	it := &Item{Notification: note("r_5"), Channel: "ch", EnqueuedAt: time.Now().Add(-time.Minute), NotBefore: time.Now().Add(-time.Minute)}
-	if err := w.sp.put(it); err != nil {
+	if _, err := w.sp.put(it); err != nil {
 		t.Fatal(err)
 	}
 	go w.run()
@@ -421,7 +421,7 @@ func TestEvictionSkipsAnAlreadyDeliveredItem(t *testing.T) {
 	// r_stuck was delivered and settled, but its file wouldn't unlink.
 	names, _ := w.sp.list()
 	w.mu.Lock()
-	w.stuck[names[0]] = struct{}{}
+	w.stuck[names[0]] = verdict{outcome: Outcome{OK: true}}
 	w.mu.Unlock()
 
 	_ = w.enqueue(note("r_new"), false) // over cap
@@ -597,7 +597,7 @@ func TestTestSendsExpireLikeAnythingElse(t *testing.T) {
 		Notification: note("r_test"), Channel: "ch", Test: true,
 		EnqueuedAt: time.Now().Add(-time.Hour), NotBefore: time.Now().Add(-time.Hour),
 	}
-	if err := w.sp.put(it); err != nil {
+	if _, err := w.sp.put(it); err != nil {
 		t.Fatal(err)
 	}
 	go w.run()
@@ -745,7 +745,7 @@ func TestSpoolTempFileIsCleanedUpWhenTheRenameFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := sp.put(it); err == nil {
+	if _, err := sp.put(it); err == nil {
 		t.Fatal("put should have failed: the destination is a non-empty directory")
 	}
 	entries, err := os.ReadDir(spoolDir)
@@ -879,7 +879,7 @@ func TestDisabledChannelBacklogStillExpires(t *testing.T) {
 
 	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
 	stale := time.Now().Add(-2 * time.Hour) // testOpts TTL is 1h
-	if err := sp.put(&Item{Notification: note("r_parked"), Channel: "ch", EnqueuedAt: stale, NotBefore: stale}); err != nil {
+	if _, err := sp.put(&Item{Notification: note("r_parked"), Channel: "ch", EnqueuedAt: stale, NotBefore: stale}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1013,7 +1013,7 @@ func spoolItem(t *testing.T, dir, channel, reqID string, age time.Duration) *spo
 		t.Fatal(err)
 	}
 	at := time.Now().Add(-age)
-	if err := sp.put(&Item{Notification: note(reqID), Channel: channel, EnqueuedAt: at, NotBefore: at}); err != nil {
+	if _, err := sp.put(&Item{Notification: note(reqID), Channel: channel, EnqueuedAt: at, NotBefore: at}); err != nil {
 		t.Fatal(err)
 	}
 	return sp

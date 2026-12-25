@@ -167,7 +167,11 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 	drain(retired, stopGrace)
 	e.mu.Lock()
 	for _, w := range retired {
-		delete(e.retiring, w.channelID)
+		w.disowned.Store(true)
+		// Not a successor's entry, if that has been retired in the meantime.
+		if e.retiring[w.channelID] == w {
+			delete(e.retiring, w.channelID)
+		}
 	}
 	e.mu.Unlock()
 	e.purgeOrphanSpools(want)
@@ -190,6 +194,9 @@ func (e *Engine) startWorkerLocked(ch ChannelRuntime) (*worker, error) {
 	}
 	w := newWorker(e.baseCtx, ch, sp, e.opts, e.reg, e.log, e.metrics)
 	e.workers[ch.ID] = w
+	if old := e.retiring[ch.ID]; old != nil {
+		old.disowned.Store(true)
+	}
 	go w.run()
 	slog.Info("outbox worker started", "channel", ch.ID)
 	return w, nil
@@ -275,6 +282,7 @@ func (e *Engine) purgeSpool(id string) {
 	if !e.orphanLocked(id) {
 		return
 	}
+	sp.sweepTemp()
 	// Only succeeds once empty, which is what we want: leftovers keep the dir.
 	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 		slog.Warn("orphan spool dir not removed", "channel", id, "err", err)
@@ -455,7 +463,12 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 	if !ok {
 		return ErrNoWorker
 	}
-	if err := w.enqueue(n, test); err != nil {
+	err := w.enqueue(n, test)
+	if os.IsNotExist(err) && e.remakeSpool(channel, w) {
+		// Nothing was queued: a write reports no error once it has renamed.
+		err = w.enqueue(n, test)
+	}
+	if err != nil {
 		return err
 	}
 	// A purge of a channel removed meanwhile may have scanned the directory
@@ -471,6 +484,26 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 		e.purgeSpool(channel)
 	}
 	return nil
+}
+
+// remakeSpool puts back a spool directory that has gone from under its worker,
+// as when someone clears a backlog by hand. Otherwise only the start of a worker
+// makes it, and every alert would be refused until a restart.
+//
+// Under the lock, and only for the worker that still has the channel. A removed
+// channel's directory is gone on purpose.
+func (e *Engine) remakeSpool(id string, w *worker) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.workers[id] != w {
+		return false
+	}
+	if err := os.MkdirAll(w.sp.dir, 0o700); err != nil {
+		slog.Error("spool dir not made again", "channel", id, "err", err)
+		return false
+	}
+	slog.Warn("spool dir was missing; made it again", "channel", id)
+	return true
 }
 
 // Shutdown stops every worker and waits for in-flight attempts to settle,
