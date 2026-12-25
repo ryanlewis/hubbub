@@ -359,7 +359,7 @@ func TestCommentedOutCredentialStaysHidden(t *testing.T) {
 	writeFile(t, chansPath, parkedHead+"password = \"pa55-word\"\n")
 	const submitted = "type = \"smtp\"\nenabled = false\n# password = \"••••••••\"\n"
 	d := html.UnescapeString(diffOf(t, saveSettings(t, s, "x", submitted, false).Body.String()))
-	if strings.Contains(d, "pa55-word") || !strings.Contains(d, `+ # password = "•••••••• (new value)"`) {
+	if strings.Contains(d, "pa55-word") || !strings.Contains(d, `+ # password = "••••••••"`) {
 		t.Errorf("diff:\n%s", d)
 	}
 	saveSettings(t, s, "x", submitted, true)

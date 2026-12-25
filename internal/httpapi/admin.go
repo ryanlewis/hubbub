@@ -370,6 +370,7 @@ type settingValue struct {
 	secret     bool
 	unsure     bool // the parser reads something else here
 	parked     bool // in a comment
+	isNew      bool // see maskDiff
 	from, to   int  // the whole setting it is part of, or the whole comment
 }
 
@@ -571,7 +572,7 @@ func putValues(body []byte, values []settingValue) []byte {
 
 // onScreen is what a confirmation shows in place of a credential, over as many
 // lines as it was written on, so that the lines of a diff keep their places.
-func (fs fileSettings) onScreen(v settingValue, isNew bool) string {
+func (fs fileSettings) onScreen(v settingValue) string {
 	lines := strings.Count(v.raw, "\n")
 	// Anything short enough that a prefix would give most of it away is masked;
 	// a 16-byte key is a poor key, but it is still a live one.
@@ -579,7 +580,7 @@ func (fs fileSettings) onScreen(v settingValue, isNew bool) string {
 		return tomlString(prefixOf(v.text))
 	}
 	mask := maskedValue
-	if isNew {
+	if v.isNew {
 		mask += newValue
 	}
 	return `"` + mask + strings.Repeat("\n"+mask, lines) + `"`
@@ -601,18 +602,27 @@ func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []co
 	// What one version hides stays hidden where the other only repeats it.
 	hideRepeats(has, had)
 	hideRepeats(had, has)
-	gained := map[string]int{}
-	key := func(v settingValue) string {
-		return fmt.Sprintf("%q %t %q", []string{v.block, v.name}, v.parked, v.text)
-	}
+	// A live value is new where there are more of it than before: a list with
+	// one entry made the same as another holds nothing that was not there. A
+	// commented-out one is new only if it was nowhere, live or not.
+	key := func(v settingValue) string { return fmt.Sprintf("%q", []string{v.block, v.name, v.text}) }
+	there, gained := map[string]bool{}, map[string]int{}
 	for _, v := range had {
-		gained[key(v)]--
+		there[key(v)] = true
+		if !v.parked {
+			gained[key(v)]--
+		}
 	}
 	for _, v := range has {
-		gained[key(v)]++
+		if !v.parked {
+			gained[key(v)]++
+		}
+	}
+	for i, v := range has {
+		has[i].isNew = v.parked && !there[key(v)] || !v.parked && gained[key(v)] > 0
 	}
 
-	masked := func(src []byte, values []settingValue, err error, gained map[string]int) []string {
+	masked := func(src []byte, values []settingValue, err error) []string {
 		var masks []settingValue
 		hidden := map[int]bool{}
 		for _, v := range values {
@@ -622,7 +632,7 @@ func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []co
 				}
 			}
 			if v.secret {
-				v.raw = fs.onScreen(v, gained[key(v)] > 0)
+				v.raw = fs.onScreen(v)
 				masks = append(masks, v)
 			}
 		}
@@ -634,7 +644,7 @@ func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []co
 		}
 		return lines
 	}
-	b, a := masked(before, had, errBefore, nil), masked(after, has, errAfter, gained)
+	b, a := masked(before, had, errBefore), masked(after, has, errAfter)
 
 	out := make([]confedit.DiffLine, len(d))
 	for i, l := range d {
