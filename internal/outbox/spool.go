@@ -39,6 +39,8 @@ type Item struct {
 	ReasonLogged bool      `json:"reasonLogged,omitempty"`
 	EnqueuedAt   time.Time `json:"enqueuedAt"`
 	Test         bool      `json:"test,omitempty"`
+
+	expired bool // what next found, for process; never stored
 }
 
 // Filenames sort lexicographically into delivery order:

@@ -38,7 +38,8 @@ func (v *verdictAdapter) Send(_ context.Context, n notify.Notification) error {
 // without a word in the log.
 //
 // It runs in a bubble, so that the time in which a message has to be settled can pass.
-// Its clock starts in 2000.
+// Its clock starts in 2000, and the worker so many minutes later: the dates in the file
+// can be any time ahead of that or behind it.
 func FuzzSpoolFile(f *testing.F) {
 	const attempted = `{"notification":{"title":"t","message":"m","requestId":"r_1"},"channel":"ch","attempts":2,`
 	for _, seed := range []struct{ name, data string }{
@@ -48,12 +49,20 @@ func FuzzSpoolFile(f *testing.F) {
 		{"1-1-r_1", attempted + `"enqueuedAt":"1999-01-01T00:00:00Z"}`},
 		{"1-00000946684800000000-r_1", ""}, {"1-00000946684800000000-r_1", "{"}, {"1-x-r_1", "\x00\xff"}, {"notes", "[]"}, {"1-2-\xff\n", "nope"},
 		{"1-1-r_1", "{}"}, {"1-1-r_1", "null"},
+		// Not before 2002, with a few minutes left.
+		{"1-00000946684800000000-r_1", attempted + `"notBefore":"2002-01-01T00:01:00Z","enqueuedAt":"2000-01-01T00:00:00Z"}`},
+		// Dated ahead of the clock, or not: that depends on the minutes.
+		{"1-00000946685100000000-r_1", `{"notification":{"title":"t","message":"m","requestId":"r_1"},"enqueuedAt":"2000-01-01T00:05:00Z"}`},
+		{"1-01893456000000000000-r_1", attempted + `"notBefore":"2030-01-01T00:00:30Z","attemptedAt":"2030-01-01T00:00:00Z","enqueuedAt":"2030-01-01T00:00:00Z"}`},
+		{"1-01893456000000000000-r_1", attempted + `"notBefore":"2030-01-01T00:02:00Z","attemptedAt":"2030-01-01T00:00:00Z","parkedUntil":"2030-01-01T00:02:00Z","refusals":3,"enqueuedAt":"2030-01-01T00:00:00Z"}`},
 	} {
 		for verdict := range byte(3) {
-			f.Add(seed.name, []byte(seed.data), verdict)
+			for _, minutes := range []uint16{0, 4, 12} {
+				f.Add(seed.name, []byte(seed.data), verdict, minutes)
+			}
 		}
 	}
-	f.Fuzz(func(t *testing.T, name string, data []byte, verdict byte) {
+	f.Fuzz(func(t *testing.T, name string, data []byte, verdict byte, minutes uint16) {
 		old := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 		defer slog.SetDefault(old)
@@ -72,7 +81,7 @@ func FuzzSpoolFile(f *testing.F) {
 		parses := json.Unmarshal(data, &it) == nil
 
 		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
+			time.Sleep(time.Duration(minutes) * time.Minute)
 			good := note("r_good")
 			if it.Notification.RequestID == good.RequestID || strings.Contains(name, good.RequestID) {
 				return
@@ -111,15 +120,9 @@ func FuzzSpoolFile(f *testing.F) {
 			if len(forGood) != 1 || forGood[0].Outcome != "ok" && !(parked && forGood[0].Outcome == "dropped: expired") {
 				t.Errorf("the good alert ended as %+v", forGood)
 			}
-			// One dated ahead of the clock has that much longer.
+			// Whatever its dates say, no worker has it for longer than the TTL.
 			if _, err := os.Lstat(file); err == nil {
-				if len(forFile) > 0 {
-					t.Errorf("still in the spool, and settled: %+v", forFile)
-				}
-				if !parses || !it.EnqueuedAt.After(start) {
-					t.Errorf("still in the spool %v after it was due to expire", time.Since(start)-opts.TTL)
-				}
-				return
+				t.Fatalf("still in the spool a minute after it was due to expire, and the log has %+v", forFile)
 			}
 			if len(forFile) != 1 || forFile[0].Kind != "terminal" || forFile[0].Outcome == "" {
 				t.Fatalf("gone from the spool, and the log has %+v", forFile)

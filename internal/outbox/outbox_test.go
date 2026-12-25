@@ -450,10 +450,8 @@ func TestEvictionSkipsAnAlreadyDeliveredItem(t *testing.T) {
 	}
 }
 
-// An unbounded Retry-After ("Retry-After: 86400" is a real free-tier answer)
-// parked a message past its own TTL: next() skips a future not-before before
-// process() ever reaches the expiry check, so the caller's 202 settled hours
-// after the message was contractually dead.
+// An unbounded Retry-After ("Retry-After: 86400" is a real free-tier answer) would
+// have a message wait past its own TTL.
 func TestRateLimitedNotBeforeIsCappedAtTheTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
