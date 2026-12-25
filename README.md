@@ -1071,12 +1071,17 @@ a push that the upstream accepted but your phone never showed.
 
 ## Deployment
 
-One static binary and three files. Cross-compile on your laptop and copy it up —
-pure stdlib means no CGO:
+One static binary and three files. Build it on your laptop and copy it up:
 
 ```sh
-GOOS=linux GOARCH=amd64 go build -o hubbub .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags -w -o hubbub .
 ```
+
+`CGO_ENABLED=0` makes it static: without it, a build on Linux with a C compiler
+gives a binary that needs a matching C library on the host. A static hubbub
+looks up host names itself, from `/etc/hosts` and DNS. The other two flags leave
+out the paths of your machine and the debugger's data, about 4 MB. Stack traces
+stay complete.
 
 `deploy/` has a systemd unit, an idempotent `install.sh` (system user,
 binary swap with `hubbub.prev`, unit, `/health` check with rollback) and a

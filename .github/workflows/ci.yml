@@ -123,13 +123,14 @@ jobs:
         run: go test -race ./...
 
       # The deploy artefact is a static Linux binary; catching a
-      # cross-compilation break in CI beats catching it mid-deploy.
+      # cross-compilation break in CI beats catching it mid-deploy. The settings
+      # are those of the build command in README, so this proves what is shipped.
       - name: Cross-compile for deploy target
         env:
           GOOS: linux
           GOARCH: amd64
           CGO_ENABLED: 0
-        run: go build -o /dev/null .
+        run: go build -trimpath -ldflags -w -o /dev/null .
 
       # go.mod names the toolchain the deploy binary is built with, so a stale
       # go.sum or an untidy require block is a difference between what CI proves
