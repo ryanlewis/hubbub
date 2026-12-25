@@ -114,11 +114,16 @@ spec follows.
    waiting handler (`Registry.Resolve` reports whether one consumed it) or by
    writing a `terminal` line to the delivery log. A `202` is a promise settled
    later in the log, never over HTTP. Expiry, eviction, corruption and channel
-   removal each go through `settle`/`finish` for this reason. What the engine
+   removal each go through `settle`/`finishLocked` for this reason. What the engine
    clears without a worker goes through `dropSpooled`, which never takes a
    message a worker still owns, nor one whose line a closing log would lose. A
-   message whose file will not unlink is remembered (`stuck`) and never re-sent;
-   unless it was delivered, it is settled when the file goes and not before.
+   worker owns its spool until the engine calls `disown`, and settles nothing
+   after that. A message whose file will not unlink is remembered (`stuck`) and
+   never re-sent; unless it was delivered, it is settled when the file goes and
+   not before.
+   Known limit: that memory ends with the worker. Disable a channel while such a
+   file is there, and a delivered message is sent again on re-enabling, or gets a
+   second line when it expires or the channel is removed.
 2. **Transient failures must not delete messages.** A spool file that won't
    *parse* is corrupt and is dropped with a log line; a file that won't *read*
    (EIO, fd exhaustion, permissions) stays queued. The same distinction governs

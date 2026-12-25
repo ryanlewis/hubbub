@@ -167,7 +167,7 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 	drain(retired, stopGrace)
 	e.mu.Lock()
 	for _, w := range retired {
-		w.disowned.Store(true)
+		w.disown()
 		// Not a successor's entry, if that has been retired in the meantime.
 		if e.retiring[w.channelID] == w {
 			delete(e.retiring, w.channelID)
@@ -195,7 +195,7 @@ func (e *Engine) startWorkerLocked(ch ChannelRuntime) (*worker, error) {
 	w := newWorker(e.baseCtx, ch, sp, e.opts, e.reg, e.log, e.metrics)
 	e.workers[ch.ID] = w
 	if old := e.retiring[ch.ID]; old != nil {
-		old.disowned.Store(true)
+		old.disown()
 	}
 	go w.run()
 	slog.Info("outbox worker started", "channel", ch.ID)

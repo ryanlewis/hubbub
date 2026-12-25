@@ -52,15 +52,13 @@ type worker struct {
 	sendCtx context.Context
 	cutOff  context.CancelFunc
 	done    chan struct{} // closed when run returns
-	// disowned is set once anything else may take messages from the spool: a
-	// successor, or the engine. Guarded by the order in settleStuckLocked.
-	disowned atomic.Bool
 
 	mu       sync.Mutex           // guards enqueue/eviction against the in-flight item
 	inFlight string               // spool file currently being delivered ("" when idle)
 	stuck    map[string]verdict   // decided but un-removable: never re-send
 	hold     map[string]time.Time // authoritative not-before, in case the rewrite didn't land
 	missing  bool                 // the spool directory is gone, and that is logged
+	disowned bool                 // the messages are someone else's now; see disown
 }
 
 // verdict is the outcome of a message whose file would not unlink.
@@ -103,6 +101,15 @@ func (w *worker) setAdapter(a adapter.Adapter) {
 // It does not block; callers that need the goroutine actually gone (before
 // purging its spool, say) then drain().
 func (w *worker) stop() { w.cancel() }
+
+// disown takes the spool away from a stopped worker, before a successor or the
+// engine may touch it. From then on this one settles nothing. Until then nobody
+// else does, so a file it finds gone was cleared by hand.
+func (w *worker) disown() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.disowned = true
+}
 
 // wait reports whether run returned before the deadline.
 func (w *worker) wait(deadline time.Time) bool {
@@ -205,7 +212,7 @@ func (w *worker) evictLocked(added string) {
 		if _, decided := w.stuck[name]; decided || name == added || name == w.inFlight {
 			continue
 		}
-		if w.finish(name, requestIDFromName(name), "",
+		if w.finishLocked(name, requestIDFromName(name), "",
 			Outcome{Channel: w.channelID, Status: "dropped: evicted"}, "evicted") {
 			over--
 		}
@@ -282,7 +289,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 		if err != nil {
 			if errors.Is(err, errCorrupt) {
 				slog.Error("spool item corrupt; dropping", "channel", w.channelID, "file", name, "err", err)
-				w.finish(name, requestIDFromName(name), "",
+				w.finishLocked(name, requestIDFromName(name), "",
 					Outcome{Channel: w.channelID, Status: "dropped: corrupt"}, "corrupt")
 				continue
 			}
@@ -316,20 +323,19 @@ func (w *worker) next() (string, *Item, time.Duration) {
 // then a restart would send it.
 //
 // A file already gone was cleared by hand, which settles nothing, so that is still
-// ours to do. Unless this worker is disowned: then whoever took over may have sent
-// or purged the message, and settled it. disowned is read after the file was found
-// gone and set before anyone else can touch it, so the answer covers that moment.
+// ours to do. A disowned worker forgets them all: its successor sends them again.
 // Caller holds w.mu.
 func (w *worker) settleStuckLocked() {
 	for name, v := range w.stuck {
-		claimed, err := w.sp.claim(name)
-		if err != nil {
-			continue
+		if !w.disowned {
+			if _, err := w.sp.claim(name); err != nil {
+				continue
+			}
+			if !v.outcome.OK {
+				w.record(v)
+			}
 		}
 		delete(w.stuck, name)
-		if !v.outcome.OK && (claimed || !w.disowned.Load()) {
-			w.record(v)
-		}
 	}
 }
 
@@ -458,30 +464,30 @@ func (w *worker) reschedule(name string, it *Item) {
 // restarts the process.
 func (w *worker) finishItem(name string, it *Item, o Outcome, metricOutcome string) {
 	reqID, callerID := it.Notification.RequestID, it.Notification.CallerID
-	if w.finish(name, reqID, callerID, o, metricOutcome) {
-		return
-	}
 	w.mu.Lock()
-	w.stuck[name] = verdict{reqID, callerID, o, metricOutcome}
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	if !w.finishLocked(name, reqID, callerID, o, metricOutcome) {
+		w.stuck[name] = verdict{reqID, callerID, o, metricOutcome}
+	}
 }
 
-// finish unspools an item and settles its terminal outcome. Removal comes
+// finishLocked unspools an item and settles its terminal outcome. Removal comes
 // first, and its error is not ignored: reporting "dropped" for a message
 // still on disk is a lie the next drain loop exposes by delivering it anyway.
-// Reports whether the file is actually gone.
+// Reports whether this worker is done with the item.
 //
-// Winning the unlink is also what grants the right to settle. The engine's
-// sweeps — the disabled-channel reaper, the purge of a channel that left the
-// config — claim items the same way and settle whatever they win, so an item
-// that vanished from under this worker has already been reported by one of
-// them.
-//
-// Safe to call with or without w.mu held — it touches no worker state.
-func (w *worker) finish(name, reqID, callerID string, o Outcome, metricOutcome string) bool {
-	claimed, err := w.sp.claim(name)
-	switch {
-	case err != nil:
+// The right to settle comes with owning the spool. The engine's sweeps — the
+// disabled-channel reaper, the purge of a channel that left the config — settle
+// what a disowned worker leaves, and a second line from here would contradict
+// theirs under the same request id and count the notification twice. Caller holds
+// w.mu, so the spool can't change hands half-way.
+func (w *worker) finishLocked(name, reqID, callerID string, o Outcome, metricOutcome string) bool {
+	if w.disowned {
+		slog.Info("spool no longer owned; leaving the item to its new owner",
+			"channel", w.channelID, "file", name, "outcome", o.Status)
+		return true
+	}
+	if _, err := w.sp.claim(name); err != nil {
 		slog.Error("spool remove failed", "channel", w.channelID, "file", name, "outcome", o.Status, "err", err)
 		if o.OK {
 			// Delivered: the send genuinely happened, so the caller is owed its
@@ -491,14 +497,6 @@ func (w *worker) finish(name, reqID, callerID string, o Outcome, metricOutcome s
 		// Otherwise it is not delivered and not removed: it's still queued, so
 		// don't settle a terminal outcome the caller would act on.
 		return false
-
-	case !claimed:
-		// Another settler got there first and owns the outcome. Settling anyway
-		// would put two contradictory terminal lines under one request id and
-		// count the same notification twice in the metrics.
-		slog.Info("spool item already claimed elsewhere; not settling twice",
-			"channel", w.channelID, "file", name, "outcome", o.Status)
-		return true
 	}
 	w.record(verdict{reqID, callerID, o, metricOutcome})
 	return true

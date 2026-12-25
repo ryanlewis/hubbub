@@ -167,13 +167,11 @@ func syncDir(dir string) error {
 }
 
 // claim removes name and reports whether this caller is the one that unlinked
-// it. A file that was already gone belongs to whoever removed it: two settlers
-// racing over the same item — a worker finishing while its channel's spool is
-// purged, say — would otherwise both write a terminal line for it.
+// it. Every unlink of a message goes through here.
 //
-// Every unlink goes through here and every caller has to look at the bool.
-// There used to be a remove() wrapper that dropped it, and the worker's finish
-// path silently settled items the reaper had already settled.
+// The engine has to look at the bool: two of its sweeps racing over the same item
+// would otherwise both write a terminal line for it. A worker need not, because
+// nobody else settles anything while it owns the spool; see disown.
 func (s *spool) claim(name string) (bool, error) {
 	if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
 		if os.IsNotExist(err) {

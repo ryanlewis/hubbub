@@ -40,6 +40,21 @@ func requestIDs(t *testing.T, sp *spool) []string {
 	return ids
 }
 
+func requestFile(t *testing.T, sp *spool, reqID string) string {
+	t.Helper()
+	names, err := sp.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if requestIDFromName(n) == reqID {
+			return n
+		}
+	}
+	t.Fatalf("%s is not queued: %v", reqID, names)
+	return ""
+}
+
 // Removing the directory is the obvious way to clear a backlog by hand.
 func TestSpoolDirIsMadeAgainForTheNextAlert(t *testing.T) {
 	for _, gone := range []string{"spool/ch", "spool"} {
@@ -302,9 +317,9 @@ func TestRefusedMessageRemovedByHandIsSettled(t *testing.T) {
 }
 
 // A worker still finishing a send can have a refusal it could not settle, while
-// the one that replaced it sends that message again. What the second got is the
-// outcome, and the only one.
-func TestRefusalSettledByTheNextWorkerIsNotSettledTwice(t *testing.T) {
+// the one that replaced it is sending that message again. What the second gets is
+// the outcome, and the only one.
+func TestReplacedWorkerSettlesNothing(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -344,17 +359,86 @@ func TestRefusalSettledByTheNextWorkerIsNotSettledTwice(t *testing.T) {
 
 	stopped := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch"}}) })
 	waitUntil(t, e, "the stop", func() bool { return e.retiring["ch"] != nil })
-	if err := e.SetChannels(on(&fakeAdapter{})); err != nil {
+	second := newHeldAdapter(nil)
+	if err := e.SetChannels(on(second)); err != nil {
 		t.Fatal(err)
 	}
-	if o := waitOutcome(t, dir, "r_1"); o != "ok" {
-		t.Errorf("r_1 settled as %q", o)
-	}
+	waitFor(t, second.started, "the refused message was never sent again")
 	close(release)
 	waitFor(t, stopped, "the first worker never finished")
+	close(second.release)
+	waitOutcome(t, dir, "r_2")
 	e.Shutdown(5 * time.Second)
 	wantOutcomes(t, dir, "r_1", "ok")
 	wantOutcomes(t, dir, "r_2", "ok")
+}
+
+// Once a channel is disabled its messages are the engine's to settle, and a worker
+// that has outlasted the wait for it has to leave them alone.
+func TestRetiredWorkerSettlesNothing(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+		t.Fatal(err)
+	}
+	stale := e.workers["ch"]
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch"}}); err != nil {
+		t.Fatal(err)
+	}
+	sp := spoolItem(t, dir, "ch", "r_1", 0)
+	name := requestFile(t, sp, "r_1")
+	it, err := sp.load(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.finishItem(name, it, Outcome{Channel: "ch", Status: "ok", OK: true}, "ok")
+	wantOutcomes(t, dir, "r_1")
+	if n := queued(t, dir, "ch"); n != 1 {
+		t.Errorf("%d messages queued, want 1", n)
+	}
+}
+
+// The end of one worker must not make the engine lose track of the next, or a
+// shutdown would not wait for the send that one is on.
+func TestRetiringWorkerIsNotForgottenForItsPredecessor(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	first, second := newHeldAdapter(nil), newHeldAdapter(nil)
+	startHeldSend(t, e, first, "r_1")
+	off := []ChannelRuntime{{ID: "ch"}}
+	firstStopped := async(func() { _ = e.SetChannels(off) })
+	waitUntil(t, e, "the first stop", func() bool { return e.retiring["ch"] != nil })
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: second}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, second.started, "the second send never started")
+	successor := e.workers["ch"]
+	secondStopped := async(func() { _ = e.SetChannels(off) })
+	waitUntil(t, e, "the second stop", func() bool { return e.retiring["ch"] == successor })
+	close(first.release)
+	waitFor(t, firstStopped, "the first worker never finished")
+	waitUntil(t, e, "the second worker staying known", func() bool { return e.retiring["ch"] == successor })
+	close(second.release)
+	waitFor(t, secondStopped, "the second worker never finished")
+	wantOutcomes(t, dir, "r_1", "ok")
+}
+
+// Clearing the file away by hand settles nothing, and the upstream has answered.
+func TestMessageRemovedByHandWhileSendingIsSettled(t *testing.T) {
+	for want, verdict := range map[string]error{"ok": nil, "failed: 400": adapter.Permanent("400")} {
+		t.Run(want, func(t *testing.T) {
+			dir := t.TempDir()
+			e, _ := newTestEngine(t, dir)
+			fa := newHeldAdapter(verdict)
+			startHeldSend(t, e, fa, "r_1")
+			if err := os.RemoveAll(filepath.Join(dir, "spool", "ch")); err != nil {
+				t.Fatal(err)
+			}
+			close(fa.release)
+			e.Shutdown(5 * time.Second)
+			wantOutcomes(t, dir, "r_1", want)
+		})
+	}
 }
 
 // A crash part-way through a write leaves its temp file, alert text and all.
