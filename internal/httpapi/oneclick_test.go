@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -410,6 +411,63 @@ func oneClick(t *testing.T, s *Server, m *fileMaker, keysPath, chansPath string)
 		fail("line endings are mixed")
 	}
 	return true
+}
+
+// A token can be both user name and password. Where the password is commented
+// out below the last setting, the user name is still hidden, though the comment
+// is not part of what the editor shows; and a save puts the real one back.
+func TestAParkedPasswordBelowTheSettingsHidesItsRepeats(t *testing.T) {
+	const token = "one-t0ken-value"
+	const head = "[mail]\ntype = \"smtp\"\nenabled = false\nusername = \"" + token + "\"\n"
+	const next = "[ntfy]\ntype = \"ntfy\"\ntopic = \"t\"\nenabled = false\n"
+	for name, between := range map[string]string{
+		"touching the next header": "# password = \"" + token + "\"\n",
+		"after a blank line":       "\n# password = \"" + token + "\"\n",
+		"among others":             "\n# note\n\n# password = \"" + token + "\"\n\n# note\n",
+	} {
+		s, _, chansPath := adminServer(t)
+		writeFile(t, chansPath, head+between+next)
+		shown := func(rec *httptest.ResponseRecorder) bool { return strings.Contains(rec.Body.String(), token) }
+
+		body, ok := openEditor(t, s, "mail")
+		if !ok || !strings.Contains(body, "username = "+maskedSecret) || shown(adminGet(t, s, "/admin?edit=mail", adminEmail)) {
+			t.Errorf("%s: the editor shows %q", name, body)
+		}
+		for _, confirm := range []bool{false, true} {
+			if rec := saveSettings(t, s, "mail", body, confirm); rec.Code != http.StatusOK || shown(rec) || read(t, chansPath) != head+between+next {
+				t.Errorf("%s: saved as it was: %d %s\n%s", name, rec.Code, banner(rec), read(t, chansPath))
+			}
+		}
+		for _, confirm := range []bool{false, true} {
+			if rec := saveSettings(t, s, "mail", body+"helo = \"h\"\n", confirm); rec.Code != http.StatusOK || shown(rec) {
+				t.Errorf("%s: saved with a change: %d %s, or shows the token", name, rec.Code, banner(rec))
+			}
+		}
+		if got := read(t, chansPath); got != head+"helo = \"h\"\n"+between+next {
+			t.Errorf("%s: saved:\n%s", name, got)
+		}
+	}
+
+	// No further than the next header: past it, the two are alike by chance.
+	for _, setting := range []string{"password", "# password"} {
+		s, _, chansPath := adminServer(t)
+		writeFile(t, chansPath, head+"\n"+next+setting+" = \""+token+"\"\n")
+		if body, _ := openEditor(t, s, "mail"); !strings.Contains(body, token) {
+			t.Errorf("%s in another channel hides a value here: %q", setting, body)
+		}
+	}
+}
+
+// The page offers no grants for a caller without a key, but a form that sends
+// some is still carried out.
+func TestGrantsForACallerWithNoKey(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	writeFile(t, keysPath, "[hook]\nurl_token = \"nh_url_token_0123456789\"\nchannels = [] # none yet\n")
+	k, _ := etags(t, s)
+	rec := adminPost(t, s, "/admin/callers/hook/grants", adminEmail, url.Values{"etag": {k}, "channel": {"ntfy"}})
+	if got := read(t, keysPath); rec.Code != http.StatusOK || !strings.HasSuffix(got, "channels = [\"ntfy\"] # none yet\n") {
+		t.Errorf("%d %s\n%s", rec.Code, banner(rec), got)
+	}
 }
 
 // A comment run that touches a header is about the channel under it. It stays

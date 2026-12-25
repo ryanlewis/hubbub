@@ -304,7 +304,7 @@ func IDs(src []byte) []string {
 // Span reports the byte range of a table's whole block: its leading comment
 // run, its header, and its body.
 //
-// Two boundary rules carry the weight here, and both were written against the
+// Three boundary rules carry the weight here, the first two written against the
 // shipped example files:
 //
 //   - The block ENDS before any trailing run of blank lines and comments.
@@ -441,6 +441,23 @@ func Body(src []byte, id string) ([]byte, error) {
 	return src[start:end], nil
 }
 
+// Trailing returns the comments and blank lines between a table's block and the
+// next header. No edit to the table reaches them, but they can still be about
+// it, which matters for what is shown of it.
+func Trailing(src []byte, id string) ([]byte, error) {
+	_, end, err := BodySpan(src, id)
+	if err != nil {
+		return nil, err
+	}
+	rest := src[end:]
+	for _, l := range scan(rest) {
+		if l.kind != kindBlank && l.kind != kindComment {
+			return rest[:l.start], nil
+		}
+	}
+	return rest, nil
+}
+
 // ReplaceBody swaps a table's body, leaving its header, its leading comments
 // and every other byte of the file untouched.
 //
@@ -463,7 +480,13 @@ func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 			return nil, fmt.Errorf("the new settings do not read back as the %q block: %w", id, cmp.Or(err, ErrUnsupported))
 		}
 		rest := body[len(in):]
-		comments := bytes.TrimLeft(rest, " \t\r\n")
+		comments := rest
+		for _, l := range scan(rest) {
+			if l.kind != kindBlank {
+				break
+			}
+			comments = rest[l.end:]
+		}
 		if len(comments) == 0 {
 			return out, nil
 		}

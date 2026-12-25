@@ -92,7 +92,7 @@ func TestCommentsOnAHeaderStayWithIt(t *testing.T) {
 // close the next table is.
 func TestACommentAtTheEndOfNewSettingsStaysTheirs(t *testing.T) {
 	for _, next := range []string{"[b]\nk = 2\n", "# about b\n[b]\nk = 2\n", "\n[b]\nk = 2\n", ""} {
-		const body = "k = 3\n# typed last\n"
+		const body = "k = 3\n  # typed last\n\t# and indented\n"
 		out, err := ReplaceBody([]byte("[a]\nk = 1\n"+next), "a", []byte(body))
 		if err != nil {
 			t.Errorf("%q: %v", next, err)
@@ -104,5 +104,26 @@ func TestACommentAtTheEndOfNewSettingsStaysTheirs(t *testing.T) {
 		if !strings.HasSuffix(string(out), next) {
 			t.Errorf("%q: what follows changed:\n%s", next, out)
 		}
+		// The blank line above it would cut it off, and is all that goes.
+		if again, err := ReplaceBody([]byte("[a]\nk = 1\n"+next), "a", []byte("k = 3\n \n\n  # typed last\n\t# and indented\n")); err != nil || string(again) != string(out) {
+			t.Errorf("%q: with a blank line above: %v\n%s", next, err, again)
+		}
+	}
+}
+
+func TestTrailingIsWhatIsLeftBeforeTheNextHeader(t *testing.T) {
+	for src, want := range map[string]string{
+		"[a]\nk = 1\n# b's\n[b]\n":               "# b's\n",
+		"[a]\nk = 1\n# a's\n\n# x\n\n# y\n[b]\n": "\n# x\n\n# y\n",
+		"[a]\nk = 1\n\n# to the end":             "\n# to the end",
+		"[a]\n[b]\n# not a's\n":                  "",
+		"[a]\n# b's\n[[b]]\n":                    "# b's\n",
+	} {
+		if got, err := Trailing([]byte(src), "a"); err != nil || string(got) != want {
+			t.Errorf("%q: %v, got %q, want %q", src, err, got, want)
+		}
+	}
+	if _, err := Trailing([]byte("[a]\n"), "b"); err == nil {
+		t.Error("found what follows a table that is not there")
 	}
 }

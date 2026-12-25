@@ -775,8 +775,9 @@ Notes on how it treats your files, since they hold every credential you have:
   they are. Untouched regions come back byte-identical. Enable, disable, grants,
   rotate and revoke keep the note after the value, and in a list they add or
   remove only the entry in question. The comment on an entry's own line goes
-  with that entry. A comment directly above a `[table]` header belongs to that
-  table, so deleting the one before it leaves the comment alone.
+  with that entry, unless another one is still on that line. A comment directly
+  above a `[table]` header belongs to that table, so deleting the one before it
+  leaves the comment alone.
 - **It cannot write a file hubbub then fails to load.** Candidates are checked
   by the real loader before anything lands; a rejected edit shows the loader's
   own error and leaves the file alone.
@@ -811,8 +812,8 @@ Notes on how it treats your files, since they hold every credential you have:
   before a change and in errors: `host`, `topic` or `channels` is shown, and a
   setting the dashboard does not know is masked like a password unless it is
   just `true`, `false` or empty. A public value that repeats a masked one in the
-  same block is masked too. At most the first ten characters of a key are shown.
-  Three things to know:
+  same block, or in the comments between it and the next header, is masked too.
+  At most the first ten characters of a key are shown. Three things to know:
   - A credential inside a public setting, such as a password in `server` or
     `args`, is not recognised.
   - A setting or a list entry commented out on a line of its own is masked as if
