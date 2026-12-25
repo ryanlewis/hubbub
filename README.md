@@ -232,6 +232,11 @@ set**. A key permitted `["ntfy","email"]` reaches both.
 outage window. Both map to the same caller id in the delivery log. Generate keys
 from a CSPRNG (`openssl rand -hex 24`); they must be at least 16 characters.
 
+`url_token`, `defaults` and `max_per_hour` are accepted but not used yet. At start,
+and whenever a changed file is loaded, hubbub logs a warning for each caller that
+sets one, and for each key that no request can match, such as one that ends in a
+space. The warning gives the key's place in the list, never the key.
+
 ```toml
 # A dashboard that reads the delivery log and sends nothing.
 [glance]

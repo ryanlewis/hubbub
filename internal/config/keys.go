@@ -64,6 +64,9 @@ func (f *flexStrings) UnmarshalTOML(v any) error {
 // Keyring is the immutable parsed keys file; swapped atomically on reload.
 type Keyring struct {
 	byKey map[string]*Caller
+	// inert is what the file sets to no effect. It is kept here for the store to log
+	// rather than logged while parsing: the dashboard parses every candidate edit too.
+	inert []inertEntry
 }
 
 func (k *Keyring) Lookup(key string) (*Caller, bool) {
@@ -158,6 +161,7 @@ func ParseKeys(src []byte, name string) (*Keyring, error) {
 			ring.byKey[key] = c
 		}
 	}
+	ring.inert = findInert(entries, md)
 	return ring, nil
 }
 
