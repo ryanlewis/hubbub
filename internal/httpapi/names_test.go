@@ -149,11 +149,12 @@ func TestLegalNeighboursDoNotBlockAnEdit(t *testing.T) {
 		old + "x = [{}]\n",
 		cron + "[\"cron\".defaults]\npriority = \"high\"\n",
 		cron + "['cron'.\"defaults\"]\npriority = \"high\"\n",
+		"[\"cron\".defaults]\npriority = \"high\"\n" + cron,
 	} {
 		s, keysPath, chansPath := adminServer(t)
 		path, action, before := chansPath, "/admin/channels/ntfy/toggle", ntfy
 		want := strings.Replace(ntfy, "false", "true", 1)
-		if strings.HasPrefix(other, cron) {
+		if strings.Contains(other, cron) {
 			path, action, before = keysPath, "/admin/callers/dev/grants", dev
 			want = strings.Replace(dev, "[]", "[\"ntfy\"]", 1)
 		}
