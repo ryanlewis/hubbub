@@ -49,7 +49,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 		s.fail(w, r, err)
 		return true
 	}
-	if etag != "" && etag != cur {
+	if etag != cur {
 		s.fail(w, r, confedit.ErrConflict)
 		return true
 	}
@@ -185,14 +185,19 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	enable := r.FormValue("enable") == "1"
+	enable := r.FormValue("enable")
 	etag := r.FormValue("etag")
+	if enable != "0" && enable != "1" {
+		s.fail(w, r, fmt.Errorf("the form did not say whether to enable or disable %q, so nothing was changed — reload the dashboard and try again", id))
+		return
+	}
+	on := enable == "1"
 
 	saved, err := s.apply(s.Admin.Channels, etag, func(src []byte) ([]byte, error) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		value := fmt.Sprintf("%t", enable)
+		value := fmt.Sprintf("%t", on)
 		out, err := tomledit.SetKeyInBlock(src, id, "enabled", value)
 		if err != nil {
 			return nil, err
@@ -204,14 +209,14 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action, word := "channel_disable", "Disabled"
-	if enable {
+	if on {
 		action, word = "channel_enable", "Enabled"
 	}
 	s.audit(r, action, id, s.Store.ReloadChannelsNow, saved)
 	// Disabling is a pause, not a purge: the spool survives so anything queued
 	// goes out when the channel comes back.
 	note := fmt.Sprintf("%s %q.", word, id)
-	if !enable {
+	if !on {
 		note += " Its spool is kept, so queued messages will go out if you re-enable it."
 	}
 	s.ok(w, r, note)
@@ -420,10 +425,9 @@ func (s *Server) handleCallerCreate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	etag := r.FormValue("etag")
-	if err := r.ParseForm(); err != nil {
-		s.fail(w, r, err)
-		return
-	}
+	// None at all is a choice, not a field that went missing: a browser sends
+	// nothing for a box that is not ticked. wholeForm and the ETag are what tell
+	// it from a form that is not the page's own.
 	granted := r.Form["channel"]
 
 	// A grant naming a channel that does not exist is dead config that looks

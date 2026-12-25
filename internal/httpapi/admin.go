@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"regexp"
 	"slices"
@@ -123,7 +124,7 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 		return s.Admin.Guard.Protect(h)
 	}
 	mutate := func(h http.HandlerFunc) http.Handler {
-		return s.Admin.Guard.Protect(csrf.Handler(h))
+		return s.Admin.Guard.Protect(csrf.Handler(s.wholeForm(h)))
 	}
 
 	mux.Handle("GET /admin", protect(s.handleAdmin))
@@ -142,26 +143,64 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /admin/callers/{id}/delete", mutate(s.handleCallerDelete))
 }
 
+// maxFormMemory is what FormValue would allow a multipart form before it goes
+// to disk.
+const maxFormMemory = 32 << 20
+
+// wholeForm parses the form before its handler reads anything from it, and
+// refuses one that did not arrive complete, or is something else.
+//
+// FormValue would drop that error and answer "" for every field, and some empty
+// fields are a choice: no ticked box on a grants form means no channels. The
+// request's context cannot stand in for the check, as a client that left partway
+// through the body is only noticed by reading it.
+func (s *Server) wholeForm(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// In this order because ParseMultipartForm on its own reports a form that
+		// is not multipart and loses the error from reading it.
+		err := r.ParseForm()
+		if err == nil {
+			err = r.ParseMultipartForm(maxFormMemory)
+		}
+		if errors.Is(err, http.ErrNotMultipart) {
+			// ParseForm leaves a body of any other type unread, without an error.
+			ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if ct == "application/x-www-form-urlencoded" || r.ContentLength == 0 {
+				err = nil
+			}
+		}
+		if err != nil {
+			// The error stays out of the page: it can quote what was sent.
+			s.fail(w, r, errors.New("the form did not arrive complete, was too large or was not a form at all, so nothing was changed — reload the dashboard and try again"))
+			return
+		}
+		h(w, r)
+	}
+}
+
 // --- view model -------------------------------------------------------------
 
 type adminView struct {
-	Nonce      string
-	Chrome     chromeView
-	Channels   []adminChannel
-	Callers    []adminCaller
-	ChannelIDs []string
-	Types      []string
-	KeysETag   string
-	ChansETag  string
+	Nonce     string
+	Chrome    chromeView
+	Channels  []adminChannel
+	Callers   []adminCaller
+	Types     []string
+	KeysETag  string
+	ChansETag string
 	// Set when the file is blank and the hub is not using it, which an empty
 	// list would otherwise pass off as nothing being configured.
 	KeysBlank  error
 	ChansBlank error
-	Notice     string
-	Error      string
-	NewKey     *newKeyView
-	Confirm    *confirmView
-	Editing    string
+	// Set when the file could not be read or does not load. An empty list says
+	// nothing about what is in it then, and an edit to it would be refused.
+	KeysFailed  bool
+	ChansFailed bool
+	Notice      string
+	Error       string
+	NewKey      *newKeyView
+	Confirm     *confirmView
+	Editing     string
 }
 
 type adminChannel struct {
@@ -238,8 +277,14 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Version: Version,
 		Actor:   actor(r),
 	}
-	if err := s.fillAdminState(v); err != nil {
-		v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
+	// Each on its own: a key has to be revocable while channels.toml is in
+	// trouble, and a channel paused while keys.toml is.
+	chErr, keyErr := s.fillChannels(v), s.fillCallers(v)
+	v.ChansFailed, v.KeysFailed = chErr != nil, keyErr != nil
+	for _, err := range []error{chErr, keyErr} {
+		if err != nil {
+			v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
+		}
 	}
 
 	// The dashboard displays live credentials and drives state changes, so it
@@ -256,10 +301,10 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 	renderPageTemplateStatus(w, tmpl, "admin.html", v, "text/html; charset=utf-8", status)
 }
 
-// fillAdminState reads both config files fresh. The files are the source of
-// truth for the editor — the in-memory store lags a hand edit by up to two
-// polls, and it does not retain adapter settings at all.
-func (s *Server) fillAdminState(v *adminView) error {
+// fillChannels and fillCallers read the config files fresh, in that order. The
+// files are the source of truth for the editor — the in-memory store lags a
+// hand edit by up to two polls, and it does not retain adapter settings at all.
+func (s *Server) fillChannels(v *adminView) error {
 	chSrc, chETag, err := s.Admin.Channels.Read()
 	if err != nil {
 		return fmt.Errorf("reading channels: %w", err)
@@ -279,7 +324,6 @@ func (s *Server) fillAdminState(v *adminView) error {
 		}
 		v.Channels = append(v.Channels, c)
 	}
-	v.ChannelIDs = live.IDs()
 	// The create form offers only what this deployment will actually write.
 	// Cosmetic — handleChannelCreate refuses the same types on its own, since a
 	// form is a suggestion and the check has to hold against a hand-rolled POST.
@@ -288,7 +332,15 @@ func (s *Server) fillAdminState(v *adminView) error {
 			v.Types = append(v.Types, t)
 		}
 	}
+	// Last, so that the channels which were found are still shown. No edit to the
+	// file would be taken until it loads again.
+	if err := s.Admin.Channels.Validate(chSrc, s.Admin.Channels.Path); err != nil {
+		return fmt.Errorf("reading channels: %w", err)
+	}
+	return nil
+}
 
+func (s *Server) fillCallers(v *adminView) error {
 	keySrc, keyETag, err := s.Admin.Keys.Read()
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
@@ -300,12 +352,13 @@ func (s *Server) fillAdminState(v *adminView) error {
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
 	}
+	live := s.Store.Channels()
 	for _, c := range ring.Callers() {
 		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent}
 		for _, k := range c.Keys {
 			ac.Keys = append(ac.Keys, adminKey{Prefix: prefixOf(k)})
 		}
-		for _, ch := range v.ChannelIDs {
+		for _, ch := range live.IDs() {
 			g := adminGrant{Channel: ch, Granted: c.Permitted(ch)}
 			if lc, ok := live.Get(ch); ok {
 				g.Enabled = lc.Enabled
