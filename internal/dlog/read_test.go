@@ -2,6 +2,7 @@ package dlog
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,12 +228,12 @@ func TestTailIsBounded(t *testing.T) {
 	l.Append(Record{Time: at(1), Kind: "request", RequestID: "r_big", CallerID: "cron",
 		Title: strings.Repeat("x", 4096), Channels: map[string]string{"ntfy": "ok"}})
 
-	buf, partial, err := l.tail(512)
+	buf, partial, more, err := l.tail(512)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !partial {
-		t.Error("tail did not report that it started mid-file")
+	if !partial || !more {
+		t.Errorf("mid-line %v, more above %v; want both", partial, more)
 	}
 	// Exactly the window: tail also reads the byte before it, to see whether the
 	// cut landed on a line boundary, and does not hand that one back.
@@ -260,12 +261,15 @@ func TestTailKeepsAWholeLineWhenTheCutLandsOnABoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf, partial, err := l.tail(st.Size() - int64(len(firstLen)) - 1)
+	buf, partial, more, err := l.tail(st.Size() - int64(len(firstLen)) - 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if partial {
 		t.Fatal("a window starting on a boundary was reported as cutting a line in half")
+	}
+	if !more {
+		t.Error("a window starting on a boundary was reported as the whole file")
 	}
 	got := parseRecent(buf, partial, Query{}).Deliveries
 	if len(got) != 1 || got[0].Title != "second" {
@@ -282,7 +286,7 @@ func TestRecentWidensThePastNonDeliveryLines(t *testing.T) {
 	l.Append(Record{Time: at(1), Kind: "request", RequestID: "r_1", CallerID: "cron", Title: "buried",
 		Channels: map[string]string{"ntfy": "ok"}})
 	// Comfortably more than the initial window, all of it noise.
-	noise := Record{Kind: "auth_fail", Peer: "10.0.0.1:1234", ClaimedIP: strings.Repeat("9", 200)}
+	noise := Record{Time: at(2), Kind: "auth_fail", Peer: "10.0.0.1:1234", ClaimedIP: strings.Repeat("9", 200)}
 	for range 12000 {
 		l.Append(noise)
 	}
@@ -294,6 +298,105 @@ func TestRecentWidensThePastNonDeliveryLines(t *testing.T) {
 	if len(page.Deliveries) != 1 || page.Deliveries[0].Title != "buried" {
 		t.Fatalf("got %+v, want the delivery the refusals buried", page.Deliveries)
 	}
+}
+
+// Where a window starts says nothing about whether there is more above it. This one
+// starts on a line, or a byte after it began, with the only delivery further up.
+func TestRecentReadsOnWhereverTheWindowStarts(t *testing.T) {
+	for _, into := range []int64{0, 1} {
+		l := openTestLog(t)
+		l.Append(sent("r_buried"))
+		st, err := l.f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		above := st.Size()
+		for range 5 {
+			l.Append(Record{Time: at(2), Kind: "auth_fail", Peer: "10.0.0.1:1234"})
+		}
+		if st, err = l.f.Stat(); err != nil {
+			t.Fatal(err)
+		}
+		page, err := l.recent(Query{Limit: 25}, st.Size()-above-into, maxTailBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Deliveries) != 1 {
+			t.Errorf("window %d bytes into a line: got %+v, want the delivery above it", into, page.Deliveries)
+		}
+	}
+}
+
+// A window that holds as many matches as were asked for has not shown that there
+// are no others.
+func TestRecentLooksFurtherBeforeSayingThatNothingWasCut(t *testing.T) {
+	l := openTestLog(t)
+	for i := 1; i <= 3; i++ {
+		l.Append(sent(fmt.Sprintf("r_%d", i)))
+	}
+	st, err := l.f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := st.Size() / 3
+	for limit, truncated := range map[int]bool{1: true, 2: true, 3: false} {
+		page, err := l.recent(Query{Limit: limit}, int64(limit)*line, maxTailBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Deliveries) != limit || page.Truncated != truncated {
+			t.Errorf("limit %d of 3: %d rows, truncated %v; want %v", limit, len(page.Deliveries), page.Truncated, truncated)
+		}
+	}
+}
+
+// A log with next to no deliveries must not be read to its beginning on every poll.
+func TestRecentReadsNoFurtherThanItsCeiling(t *testing.T) {
+	l := openTestLog(t)
+	l.Append(sent("r_far"))
+	for range 20 {
+		l.Append(Record{Time: at(2), Kind: "auth_fail", Peer: "10.0.0.1:1234"})
+	}
+	f := &readCounter{file: l.f}
+	l.f = f
+	page, err := l.recent(Query{Limit: 25}, 100, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Deliveries) != 0 || page.Truncated {
+		t.Errorf("got %+v, want nothing: the delivery is above the ceiling", page)
+	}
+	// One more than the window, to see whether it starts on a line.
+	if f.most != 501 {
+		t.Errorf("read %d bytes at once, want 501", f.most)
+	}
+}
+
+// Nor further than it takes to know that the limit cut something off.
+func TestRecentStopsOnceTheLimitIsPassed(t *testing.T) {
+	l := openTestLog(t)
+	for i := range 40 {
+		l.Append(sent(fmt.Sprintf("r_%02d", i)))
+	}
+	f := &readCounter{file: l.f}
+	l.f = f
+	page, err := l.recent(Query{Limit: 2}, 1000, maxTailBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Deliveries) != 2 || !page.Truncated || f.most != 1001 {
+		t.Errorf("%d rows, truncated %v, %d bytes read at once; want 2, true and 1001", len(page.Deliveries), page.Truncated, f.most)
+	}
+}
+
+type readCounter struct {
+	file
+	most int
+}
+
+func (r *readCounter) ReadAt(p []byte, off int64) (int, error) {
+	r.most = max(r.most, len(p))
+	return r.file.ReadAt(p, off)
 }
 
 // dispatch deregisters its waiters before handleNotify writes the request line,

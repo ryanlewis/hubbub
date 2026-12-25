@@ -6,6 +6,8 @@ package dlog
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -42,7 +44,17 @@ type Record struct {
 
 type Logger struct {
 	mu sync.Mutex
-	f  *os.File
+	f  file
+}
+
+// file is the *os.File behind a Logger, as far as it is used. Tests put a disk that
+// fails in its place.
+type file interface {
+	io.Writer
+	io.ReaderAt
+	io.Closer
+	Stat() (os.FileInfo, error)
+	Sync() error
 }
 
 // Open opens (or creates) the delivery log for appending.
@@ -72,9 +84,13 @@ func (l *Logger) Append(r Record) {
 		slog.Error("delivery log encode failed", "err", err)
 		return
 	}
+	line = append(line, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, err := l.f.Write(append(line, '\n')); err != nil {
+	if l.midLine() {
+		line = append([]byte{'\n'}, line...)
+	}
+	if _, err := l.f.Write(line); err != nil {
 		slog.Error("delivery log write failed", "err", err)
 		return
 	}
@@ -88,6 +104,28 @@ func (l *Logger) Append(r Record) {
 			slog.Error("delivery log sync failed", "err", err)
 		}
 	}
+}
+
+// midLine reports whether the file ends part-way through a line, as after a write
+// that a full disk or a crash cut short. A record added to that would be as
+// unreadable as the piece before it. The piece stays: readers skip it.
+//
+// It looks at the file each time rather than remember how the last write went. An
+// earlier process may have left the piece, and a rotation by copytruncate may have
+// taken it away. Caller holds l.mu.
+func (l *Logger) midLine() bool {
+	st, err := l.f.Stat()
+	if err != nil {
+		return true // a blank line costs nothing
+	}
+	if st.Size() == 0 {
+		return false
+	}
+	var last [1]byte
+	if _, err := l.f.ReadAt(last[:], st.Size()-1); err != nil {
+		return !errors.Is(err, io.EOF) // truncated since
+	}
+	return last[0] != '\n'
 }
 
 func (l *Logger) Close() error {

@@ -609,7 +609,8 @@ that was used and the query it ran. The response is
 content in JSON.
 
 The read covers the tail of the log rather than all of it, so it stays bounded
-however large the file grows; older history is still there for `grep`. The
+however large the file grows: at most the last 32 MB. What is older is not in the
+answer, and `truncated` does not count it; it is still there for `grep`. The
 window grows when it has to: most of the file may be refusals or admin lines
 rather than deliveries, and a fixed window would let a scanner push every real
 delivery out of view and answer a legitimate poll with silence. It is
