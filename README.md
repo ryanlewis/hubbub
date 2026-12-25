@@ -621,10 +621,11 @@ any of this.
 Meanwhile the repeats count towards `limit`: `truncated` can stay `true`, and
 what is cut is still the oldest `ts`. Without `since`, the items from before the
 step sort above the newer ones, so it is new items that `limit` cuts off first.
-If the clock had been far ahead, that lasts until it gets there. To end it,
-rotate the log and then start again without `since`. Do the latter as well if
-the log happens to be rotated in the meantime, since the times from before are
-then gone.
+This lasts until the clock has passed the times from before. To end it sooner,
+rotate the log and then start again without `since`. That has a price: what was
+logged up to the rotation, after the step as well, is then in the rotated file
+only and no longer in the answers. Start again without `since` too if the log
+happens to be rotated in the meantime.
 
 Unknown query parameters are rejected with `400`, for the same reason unknown
 body fields are: a misspelled `chanel=` that quietly returns everything is a

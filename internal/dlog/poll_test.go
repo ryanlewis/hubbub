@@ -250,6 +250,67 @@ func TestAClockSetBack(t *testing.T) {
 	}
 }
 
+// The clock goes back while a line waits for the next millisecond. The wait is no longer
+// for that, and the step counts like any other.
+func TestAClockSetBackDuringTheWait(t *testing.T) {
+	for _, step := range []time.Duration{30 * time.Second, time.Hour} {
+		t.Run(step.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				warned := captureLog(t)
+				l := openTestLog(t)
+				start := time.Now().UTC()
+				l.last, l.read = start, true
+				calls := 0
+				got := l.stamp(func() time.Time {
+					if calls++; calls == 1 {
+						return time.Now()
+					}
+					return time.Now().Add(-step)
+				})
+				if took := time.Since(start); took != time.Millisecond {
+					t.Errorf("waited %v, want a millisecond", took)
+				}
+				want, warnings := start.Add(time.Millisecond), 0
+				if step > maxHold {
+					want, warnings = want.Add(-step), 1
+				}
+				if !got.Equal(want) || !l.last.Equal(want) {
+					t.Errorf("stamped %v and kept %v, want %v", got, l.last, want)
+				}
+				if n := strings.Count(warned.String(), "clock set back"); n != warnings {
+					t.Errorf("%d warnings, want %d:\n%s", n, warnings, warned)
+				}
+			})
+		})
+	}
+}
+
+// An operator who puts the clock right and restarts hears of it then, not when the next
+// notification comes in, and once.
+func TestOpenWarnsOfALogAheadOfTheClock(t *testing.T) {
+	for _, ahead := range []time.Duration{-time.Hour, maxHold, maxHold + 1, time.Hour} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := openTestLog(t)
+				l.Append(Record{Time: time.Now().Add(ahead), Kind: "read"})
+				warned := captureLog(t)
+				l = reopened(t, l)
+				want := 0
+				if ahead > maxHold {
+					want = 1
+				}
+				if got := strings.Count(warned.String(), "rotate the log"); got != want {
+					t.Errorf("%d warnings on opening, want %d:\n%s", got, want, warned)
+				}
+				l.Append(unstamped("r_1", "ok"))
+				if got := strings.Count(warned.String(), "rotate the log"); got != want {
+					t.Errorf("%d warnings after a line, want %d:\n%s", got, want, warned)
+				}
+			})
+		})
+	}
+}
+
 // A clock with a monotonic reading would never be seen to go back.
 func TestTheLastTimeIsWallClockOnly(t *testing.T) {
 	l := openTestLog(t)

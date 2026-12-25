@@ -77,6 +77,9 @@ func Open(path string) (*Logger, error) {
 	}
 	l := &Logger{f: f}
 	l.last = l.lastTime()
+	if now := time.Now().UTC(); l.follows(now) {
+		l.last, l.read = now, false
+	}
 	return l, nil
 }
 
@@ -101,7 +104,7 @@ func (l *Logger) Append(r Record) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if r.Time.IsZero() {
-		r.Time = l.stamp()
+		r.Time = l.stamp(time.Now)
 	}
 	line, err := json.Marshal(r)
 	if err != nil {
@@ -146,24 +149,34 @@ const maxHold = time.Minute
 // of the clock, in the end by more than maxHold.
 //
 // Caller holds l.mu.
-func (l *Logger) stamp() time.Time {
+func (l *Logger) stamp(clock func() time.Time) time.Time {
 	// UTC also drops the monotonic reading. Comparing by that would not notice that
 	// the clock was set back.
-	now, floor := time.Now().UTC(), l.last
+	now, floor := clock().UTC(), l.last
 	if l.read {
 		floor = floor.Truncate(timeResolution).Add(timeResolution)
 		if wait := floor.Sub(now); wait > 0 && l.last.Sub(now) <= maxHold {
+			// Everyone else waits meanwhile, so never for the clock to catch up.
 			time.Sleep(min(wait, timeResolution))
-			now = time.Now().UTC()
+			now = clock().UTC()
 		}
 	}
-	if l.last.Sub(now) > maxHold {
-		slog.Warn("clock set back, delivery log follows it", "last", l.last, "now", now)
-	} else if now.Before(floor) {
+	if !l.follows(now) && now.Before(floor) {
 		now = floor
 	}
 	l.last, l.read = now, false
 	return now
+}
+
+// follows reports whether the clock was set back too far to hold the last time, and
+// tells the operator if so.
+func (l *Logger) follows(now time.Time) bool {
+	if l.last.Sub(now) <= maxHold {
+		return false
+	}
+	slog.Warn("clock set back, delivery log follows it: pollers of /v1/recent get items again until the clock has passed the last time; to end that, rotate the log and have them start again without since",
+		"last", l.last, "now", now)
+	return true
 }
 
 // midLine reports whether the file ends part-way through a line, as after a write
