@@ -1,11 +1,14 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -15,19 +18,11 @@ import (
 // the inode out from under a kernel watch anyway). A failed parse keeps the old
 // set — validate-before-swap.
 type Store struct {
-	cfg *Config
-
 	keys     atomic.Pointer[Keyring]
 	channels atomic.Pointer[ChannelSet]
 
-	// Content hashes of the last *successful* load, and a token for the last
-	// failure already reported. A file is retried every poll until it loads, so
-	// the second pair keeps a permanently-broken file from repeating one error
-	// line forever.
-	keysHash         string
-	channelsHash     string
-	keysErrToken     string
-	channelsErrToken string
+	keysFile     *watchedFile
+	channelsFile *watchedFile
 
 	// OnChannelsChange is invoked (from the watch goroutine) after a
 	// successful channels reload, so the outbox can rebuild its workers.
@@ -38,39 +33,88 @@ type Store struct {
 	reload chan struct{}
 }
 
+// watchedFile is the reload state of one config file. Everything but saved
+// belongs to the watch goroutine alone.
+type watchedFile struct {
+	path    string
+	what    string // names the file in log lines
+	load    func(src []byte) error
+	changed func() // runs after a reload, not after the load at startup
+
+	// Content hash of the last *successful* load, and a token for the last
+	// failure already reported. A file is retried every poll until it loads, so
+	// the second keeps a permanently-broken file from repeating one error line
+	// forever.
+	loaded   string
+	reported string
+
+	// seen is the hash the previous poll read. A change is acted on once two
+	// polls in a row agree on it.
+	seen string
+
+	// saved holds the hashes of what the dashboard has written since the last
+	// time this file was read. Content rather than a "just saved" flag: a hand
+	// edit can land between the save and the read, and a flag would wave that
+	// through unsettled. A set, because two saves can report in either order.
+	mu    sync.Mutex
+	saved map[string]struct{}
+}
+
 func NewStore(cfg *Config) (*Store, error) {
-	s := &Store{cfg: cfg, reload: make(chan struct{}, 1)}
+	s := &Store{reload: make(chan struct{}, 1)}
+	s.keysFile = &watchedFile{path: cfg.KeysFile, what: "keys", load: s.loadKeys, changed: s.keysChanged}
+	s.channelsFile = &watchedFile{path: cfg.ChannelsFile, what: "channels", load: s.loadChannels, changed: s.channelsChanged}
 
-	keySrc, keyHash, err := readHashed(cfg.KeysFile)
-	if err != nil {
-		return nil, err
+	for _, f := range []*watchedFile{s.keysFile, s.channelsFile} {
+		src, hash, err := readHashed(f.path)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.load(src); err != nil {
+			return nil, err
+		}
+		// Stamped from the bytes that were actually parsed, so the first poll
+		// cannot see a spurious change.
+		f.loaded = hash
 	}
-	ring, err := ParseKeys(keySrc, cfg.KeysFile)
-	if err != nil {
-		return nil, err
-	}
-	chSrc, chHash, err := readHashed(cfg.ChannelsFile)
-	if err != nil {
-		return nil, err
-	}
-	chs, err := ParseChannels(chSrc, cfg.ChannelsFile)
-	if err != nil {
-		return nil, err
-	}
-
-	s.keys.Store(ring)
-	s.channels.Store(chs)
-	// Stamped from the bytes that were actually parsed, so the first poll cannot
-	// see a spurious change.
-	s.keysHash = keyHash
-	s.channelsHash = chHash
 	return s, nil
 }
 
 func (s *Store) Keyring() *Keyring     { return s.keys.Load() }
 func (s *Store) Channels() *ChannelSet { return s.channels.Load() }
 
-// Watch polls both files until ctx is done. Poll interval bounds revocation
+func (s *Store) loadKeys(src []byte) error {
+	ring, err := ParseKeys(src, s.keysFile.path)
+	if err != nil {
+		return err
+	}
+	s.keys.Store(ring)
+	return nil
+}
+
+func (s *Store) keysChanged() {
+	slog.Info("keys reloaded", "file", s.keysFile.path)
+}
+
+func (s *Store) loadChannels(src []byte) error {
+	chs, err := ParseChannels(src, s.channelsFile.path)
+	if err != nil {
+		return err
+	}
+	s.channels.Store(chs)
+	return nil
+}
+
+func (s *Store) channelsChanged() {
+	chs := s.Channels()
+	slog.Info("channels reloaded", "file", s.channelsFile.path, "channels", chs.IDs())
+	if s.OnChannelsChange != nil {
+		s.OnChannelsChange(chs)
+	}
+}
+
+// Watch polls both files until ctx is done. A hand edit is live within two
+// intervals of the last write to the file, which is what bounds revocation
 // latency; a few seconds keeps "revoke in under a minute" honest.
 func (s *Store) Watch(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
@@ -81,102 +125,150 @@ func (s *Store) Watch(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 			s.pollOnce()
+			// A channel reload can block for seconds on a retiring worker, with
+			// the next tick queued behind it. Unreset, that tick and the one after
+			// could fall any distance apart, and it is the full interval between
+			// two polls that tells a finished file from one still being written.
+			t.Reset(interval)
 		case <-s.reload:
-			s.pollOnce()
+			s.loadSaved()
 		}
 	}
 }
 
-// ReloadNow asks the watcher to poll immediately, so a change this process
-// just wrote is live in milliseconds rather than up to one poll interval
-// later.
+// ReloadKeysNow asks the watcher to load a keys file this process just wrote,
+// so the change is live in milliseconds rather than up to two poll intervals
+// later. saved is what was written: only a file still holding exactly those
+// bytes skips the wait, because only the dashboard's atomic rename is known not
+// to be half-finished.
 //
-// It signals rather than reloading inline, deliberately. Every hash and token
-// field on Store is unsynchronised, and safe only because exactly one goroutine
-// — the watcher — ever touches them; calling pollOnce from an HTTP handler would
-// race those fields and could run two OnChannelsChange callbacks (and so two
-// Engine.SetChannels reconciles) concurrently, which today cannot happen.
-// Waking the owner keeps that property for free.
+// It signals rather than reloading inline, deliberately. The reload state is
+// unsynchronised, and safe only because exactly one goroutine — the watcher —
+// ever touches it; reloading from an HTTP handler would race those fields and
+// could run two OnChannelsChange callbacks (and so two Engine.SetChannels
+// reconciles) concurrently, which today cannot happen. Waking the owner keeps
+// that property for free.
 //
 // Non-blocking: a wake-up already queued covers this caller too, and the
-// ticker is the backstop if no watcher is running at all.
-func (s *Store) ReloadNow() {
+// ticker is the backstop if the wake-up's read fails.
+func (s *Store) ReloadKeysNow(saved []byte) { s.reloadNow(s.keysFile, saved) }
+
+// ReloadChannelsNow is ReloadKeysNow for the channels file.
+func (s *Store) ReloadChannelsNow(saved []byte) { s.reloadNow(s.channelsFile, saved) }
+
+func (s *Store) reloadNow(f *watchedFile, saved []byte) {
+	// Before the wake-up, or the watcher could run and find nothing to load.
+	f.addSaved(hashOf(saved))
 	select {
 	case s.reload <- struct{}{}:
 	default:
 	}
 }
 
-// pollOnce reloads either file whose content has changed since it last loaded.
-//
-// The hash is stamped only on success. Consuming the change up front means a
-// single transient failure — fd exhaustion, EIO, a read that caught a
-// non-atomic writer mid-write — permanently swallows that edit: no later poll
-// sees a difference, so a revoked key keeps authenticating until someone
-// touches the file again. The spool guards this same transient-vs-permanent
-// distinction; the config watcher has to as well.
+// pollOnce reloads either file whose content has changed since it last loaded
+// and has stopped changing.
 func (s *Store) pollOnce() {
-	s.reloadKeys()
-	s.reloadChannels()
+	s.keysFile.check(true)
+	s.channelsFile.check(true)
 }
 
-func (s *Store) reloadKeys() {
-	src, hash, err := readHashed(s.cfg.KeysFile)
+// loadSaved handles a dashboard wake-up. It loads what the dashboard saved and
+// nothing else, and does not count as a poll: it lands at an arbitrary moment,
+// so counting it would let two reads a millisecond apart wave through a hand
+// edit that is half-way through being written, to either file.
+func (s *Store) loadSaved() {
+	s.keysFile.check(false)
+	s.channelsFile.check(false)
+}
+
+// check reads the file once and loads it if it is due. polling says whether this
+// is one of the evenly spaced reads that settling is judged by.
+//
+// loaded is stamped only on success. Consuming the change up front means a
+// single transient failure — fd exhaustion, EIO — permanently swallows that
+// edit: no later poll sees a difference, so a revoked key keeps authenticating
+// until someone touches the file again. The spool guards this same
+// transient-vs-permanent distinction; the config watcher has to as well.
+func (f *watchedFile) check(polling bool) {
+	// Taken before the read. The other way round, a save landing between the two
+	// would be compared with the file it had just replaced, and forgotten.
+	saved := f.takeSaved()
+	if !polling && len(saved) == 0 {
+		return
+	}
+	src, hash, err := readHashed(f.path)
 	if err != nil {
 		// A file that will not read is not a change. Parsing what we did not get
-		// would hand ParseKeys an empty document, which is a *valid* keys file
-		// with no callers in it — every key revoked, from one EIO.
-		logReloadFailure(&s.keysErrToken, "unread:"+err.Error(),
-			"keys unreadable; keeping previous keyring, will retry", err)
+		// would hand the loader an empty document, which is a *valid* file with
+		// nothing in it — every key revoked, from one EIO.
+		f.seen = ""
+		for h := range saved {
+			f.addSaved(h)
+		}
+		f.reportFailure("unread:"+err.Error(), f.what+" unreadable; keeping previous set, will retry", err)
 		return
 	}
-	if hash == s.keysHash {
+	settled := polling && hash == f.seen
+	if polling {
+		f.seen = hash
+	}
+	if hash == f.loaded {
+		f.reported = ""
 		return
 	}
-	ring, err := ParseKeys(src, s.cfg.KeysFile)
-	if err != nil {
-		logReloadFailure(&s.keysErrToken, hash, "keys reload failed; keeping previous keyring, will retry", err)
+	if _, ours := saved[hash]; !ours {
+		// scp, cp, a shell redirect and some editors empty the file and then
+		// write it, and any prefix that ends between two tables parses. Loading
+		// one reads as "everything below here was removed": callers refused, and
+		// a removed channel's backlog is settled and deleted, which the finished
+		// file arriving a moment later does not bring back.
+		if !settled {
+			return
+		}
+		// Settling cannot help a file left blank for good, which is what a full
+		// disk does, and a blank file parses. Nothing on disk tells that from an
+		// operator removing every entry, so the operator has to leave a comment.
+		if len(bytes.TrimSpace(src)) == 0 {
+			f.reportFailure("blank", f.what+" file is blank; keeping previous set, will retry",
+				fmt.Errorf("%s: no content (to remove every entry on purpose, leave a comment in the file)", f.path))
+			return
+		}
+	}
+	if err := f.load(src); err != nil {
+		f.reportFailure(hash, f.what+" reload failed; keeping previous set, will retry", err)
 		return
 	}
-	s.keys.Store(ring)
-	s.keysHash = hash
-	s.keysErrToken = ""
-	slog.Info("keys reloaded", "file", s.cfg.KeysFile)
+	f.loaded = hash
+	f.reported = ""
+	f.changed()
 }
 
-func (s *Store) reloadChannels() {
-	src, hash, err := readHashed(s.cfg.ChannelsFile)
-	if err != nil {
-		logReloadFailure(&s.channelsErrToken, "unread:"+err.Error(),
-			"channels unreadable; keeping previous set, will retry", err)
+// reportFailure logs a failed reload once per distinct token. The retry runs
+// every poll regardless — this only stops a file left broken from filling the
+// journal with the same line every few seconds.
+func (f *watchedFile) reportFailure(token, msg string, err error) {
+	if f.reported == token {
 		return
 	}
-	if hash == s.channelsHash {
-		return
-	}
-	chs, err := ParseChannels(src, s.cfg.ChannelsFile)
-	if err != nil {
-		logReloadFailure(&s.channelsErrToken, hash, "channels reload failed; keeping previous set, will retry", err)
-		return
-	}
-	s.channels.Store(chs)
-	s.channelsHash = hash
-	s.channelsErrToken = ""
-	slog.Info("channels reloaded", "file", s.cfg.ChannelsFile, "channels", chs.IDs())
-	if s.OnChannelsChange != nil {
-		s.OnChannelsChange(chs)
-	}
-}
-
-// logReloadFailure reports a failed reload once per distinct token. The retry
-// runs every poll regardless — this only stops a file left broken from filling
-// the journal with the same line every few seconds.
-func logReloadFailure(reported *string, token, msg string, err error) {
-	if *reported == token {
-		return
-	}
-	*reported = token
+	f.reported = token
 	slog.Error(msg, "err", err)
+}
+
+func (f *watchedFile) addSaved(hash string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.saved == nil {
+		f.saved = make(map[string]struct{})
+	}
+	f.saved[hash] = struct{}{}
+}
+
+func (f *watchedFile) takeSaved() map[string]struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	saved := f.saved
+	f.saved = nil
+	return saved
 }
 
 // readHashed reads a config file and hashes what it read.
@@ -194,6 +286,10 @@ func readHashed(path string) (src []byte, hash string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
+	return src, hashOf(src), nil
+}
+
+func hashOf(src []byte) string {
 	sum := sha256.Sum256(src)
-	return src, hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(sum[:])
 }

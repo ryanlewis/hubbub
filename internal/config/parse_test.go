@@ -122,9 +122,9 @@ channels = ["ntfy", "email"]
 	}
 }
 
-// ReloadNow must not reload inline: every mtime field on Store is
-// unsynchronised and safe only because the watcher alone touches them. This
-// test is the -race regression guard for that.
+// A dashboard save must not reload inline: the reload state is unsynchronised
+// and safe only because the watcher alone touches it. This test is the -race
+// regression guard for that.
 func TestReloadNowIsRaceFreeAlongsideWatch(t *testing.T) {
 	dir := t.TempDir()
 	kp := filepath.Join(dir, "keys.toml")
@@ -142,8 +142,9 @@ func TestReloadNowIsRaceFreeAlongsideWatch(t *testing.T) {
 	go store.Watch(ctx, time.Millisecond)
 
 	for i := range 50 {
-		write(t, kp, "[a]\nkey = \"0123456789abcdef012"+string(rune('a'+i%26))+"\"\nchannels = []\n")
-		store.ReloadNow()
+		src := "[a]\nkey = \"0123456789abcdef012" + string(rune('a'+i%26)) + "\"\nchannels = []\n"
+		write(t, kp, src)
+		store.ReloadKeysNow([]byte(src))
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -172,14 +173,14 @@ func TestReloadNowDoesNotBlockWithoutAWatcher(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		for range 10 {
-			store.ReloadNow()
+			store.ReloadKeysNow(nil)
 		}
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("ReloadNow blocked with no watcher draining the channel")
+		t.Fatal("ReloadKeysNow blocked with no watcher draining the channel")
 	}
 }
 

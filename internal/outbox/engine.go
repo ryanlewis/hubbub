@@ -24,10 +24,11 @@ import (
 // its current attempt before its spool is purged.
 const stopGrace = 15 * time.Second
 
-// reapInterval is how often the spools of configured-but-disabled channels are
-// swept for expired items. Disabling stops the worker that would otherwise
-// apply the TTL, so without the sweep a parked channel's backlog outlives its
-// TTL on disk with no terminal log line and every 202 it holds stays unsettled.
+// reapInterval is how often spools no worker is draining are swept for expired
+// items: those of disabled channels, and those no configured channel owns. The
+// worker is what would otherwise apply the TTL, so without the sweep such a
+// backlog outlives its TTL on disk with no terminal log line and every 202 it
+// holds stays unsettled.
 const reapInterval = time.Minute
 
 // ChannelRuntime is what the engine needs to run one channel instance —
@@ -99,7 +100,8 @@ func safeSpoolName(id string) bool {
 // SetChannels reconciles running workers with the (re)loaded channel set:
 // enabled channels get a worker, disabled ones are stopped but keep their
 // spool (disabling is a pause, not a purge), and channels that have left the
-// config entirely have their backlog settled and their spool removed.
+// config entirely have their backlog settled and their spool removed — unless
+// nothing at all is configured, when every spool is left where it is.
 //
 // Returns an error naming the channels whose spool could not be initialised.
 // They stay wanted — Enqueue retries the init rather than leaving the channel
@@ -170,8 +172,13 @@ func (e *Engine) startWorkerLocked(ch ChannelRuntime) (*worker, error) {
 
 // purgeOrphanSpools settles and clears the spool of any channel that is no
 // longer configured at all. Without this a renamed or deleted channel's
-// backlog sits on disk forever: never delivered, never expired, never given
-// the terminal log line that settles its 202.
+// backlog would wait out its TTL for a channel that is not coming back, and its
+// directory would stay for good.
+//
+// An empty set purges nothing. It is what a truncated or not yet restored
+// channels.toml looks like at startup, it makes every spool an orphan at once,
+// and a purge cannot be undone when the real file arrives. The sweep still
+// applies the TTL, so waiting holds nothing for ever.
 func (e *Engine) purgeOrphanSpools(want map[string]ChannelRuntime) {
 	entries, err := os.ReadDir(e.opts.SpoolDir)
 	if err != nil {
@@ -190,6 +197,16 @@ func (e *Engine) purgeOrphanSpools(want map[string]ChannelRuntime) {
 		}
 		if !safeSpoolName(id) {
 			slog.Warn("spool dir with an unusable channel name left alone", "dir", id)
+			continue
+		}
+		if len(want) == 0 {
+			sp := &spool{dir: filepath.Join(e.opts.SpoolDir, id)}
+			if n, err := sp.count(); err != nil {
+				slog.Error("orphan spool scan failed", "channel", id, "err", err)
+			} else if n > 0 {
+				slog.Warn("no channels configured; keeping spool until its messages expire or a channel is configured",
+					"channel", id, "messages", n)
+			}
 			continue
 		}
 		e.purgeSpool(id)
@@ -251,9 +268,10 @@ func (e *Engine) settle(id, reqID, callerID, status, metricOutcome string) {
 	})
 }
 
-// reapLoop applies the flat TTL to channels that are configured but disabled.
-// Disabling is a pause, not a purge — the spool is kept deliberately — but it
-// also stops the only goroutine that would ever expire that spool's contents.
+// reapLoop applies the flat TTL to spools that are kept on purpose with no
+// worker: a disabled channel's, because disabling is a pause and not a purge,
+// and every spool while no channel is configured at all. The worker is the only
+// other goroutine that would ever expire their contents.
 func (e *Engine) reapLoop() {
 	t := time.NewTicker(reapInterval)
 	defer t.Stop()
@@ -267,12 +285,28 @@ func (e *Engine) reapLoop() {
 	}
 }
 
+// reapDisabled sweeps the disabled channels' spools and any directory no
+// configured channel owns, whether that was kept because nothing is configured
+// or because its purge failed part-way.
+//
+// An emptied directory is left for the next purge. Removing it here could pull
+// it out from under a worker starting on the same id, whose every enqueue would
+// then fail.
 func (e *Engine) reapDisabled() {
+	entries, err := os.ReadDir(e.opts.SpoolDir)
+	if err != nil && !os.IsNotExist(err) {
+		slog.Error("spool dir scan failed", "dir", e.opts.SpoolDir, "err", err)
+	}
 	e.mu.Lock()
 	var ids []string
 	for id, ch := range e.wanted {
 		if !ch.Enabled && safeSpoolName(id) {
 			ids = append(ids, id)
+		}
+	}
+	for _, ent := range entries {
+		if _, ok := e.wanted[ent.Name()]; !ok && ent.IsDir() && safeSpoolName(ent.Name()) {
+			ids = append(ids, ent.Name())
 		}
 	}
 	e.mu.Unlock()
@@ -281,15 +315,15 @@ func (e *Engine) reapDisabled() {
 	}
 }
 
-// expireSpool settles every item in a stopped channel's spool that has outlived
-// the TTL. It claims each file before settling, so re-enabling the channel
+// expireSpool settles every item in a workerless spool that has outlived the
+// TTL. It claims each file before settling, so re-enabling the channel
 // mid-sweep can't produce two terminal lines for one message.
 func (e *Engine) expireSpool(id string) {
 	sp := &spool{dir: filepath.Join(e.opts.SpoolDir, id)}
 	names, err := sp.list()
 	if err != nil {
 		if !os.IsNotExist(err) {
-			slog.Error("disabled spool scan failed", "channel", id, "err", err)
+			slog.Error("parked spool scan failed", "channel", id, "err", err)
 		}
 		return
 	}
@@ -307,7 +341,7 @@ func (e *Engine) expireSpool(id string) {
 			// worker that would have is stopped, which is why the sweep exists.
 			// Skipping it would leave the file queued forever with its 202 never
 			// settled.
-			slog.Error("spool item corrupt in disabled channel; dropping",
+			slog.Error("spool item corrupt in parked spool; dropping",
 				"channel", id, "file", name, "err", err)
 			if claimed, err := sp.claim(name); err != nil || !claimed {
 				continue
@@ -326,7 +360,7 @@ func (e *Engine) expireSpool(id string) {
 		e.settle(id, it.Notification.RequestID, it.Notification.CallerID, "dropped: expired", "expired")
 	}
 	if expired > 0 || corrupt > 0 {
-		slog.Info("disabled channel backlog swept", "channel", id, "expired", expired, "corrupt", corrupt)
+		slog.Info("parked spool swept", "channel", id, "expired", expired, "corrupt", corrupt)
 	}
 }
 
@@ -364,11 +398,13 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 	// that scanned the directory before this write landed would leave the item
 	// with no worker to deliver it and no terminal line to settle it. Re-check
 	// and clean up here; purgeSpool claims each file, so racing the purge
-	// itself can't double-settle.
+	// itself can't double-settle. With nothing configured there was no purge to
+	// race, and the item waits with the rest of the backlog.
 	e.mu.Lock()
 	_, stillWanted := e.wanted[channel]
+	noneWanted := len(e.wanted) == 0
 	e.mu.Unlock()
-	if !stillWanted {
+	if !stillWanted && !noneWanted {
 		e.purgeSpool(channel)
 	}
 	return nil

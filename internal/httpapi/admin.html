@@ -360,7 +360,8 @@ label.grant:has(input:checked) .paused { color: inherit; }
 <p class="lede">
   Where notifications go. Disabling one is a pause, not a purge — the spool is
   kept, so anything queued goes out when you enable it again. Deleting one
-  settles that backlog and removes the spool for good.
+  settles that backlog and removes the spool for good, except that deleting the
+  last one leaves its backlog to expire.
 </p>
 
 {{range .Channels}}

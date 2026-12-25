@@ -214,8 +214,8 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 }
 
 // fillAdminState reads both config files fresh. The files are the source of
-// truth for the editor — the in-memory store lags by up to one poll, and it
-// does not retain adapter settings at all.
+// truth for the editor — the in-memory store lags a hand edit by up to two
+// polls, and it does not retain adapter settings at all.
 func (s *Server) fillAdminState(v *adminView) error {
 	chSrc, chETag, err := s.Admin.Channels.Read()
 	if err != nil {
@@ -270,8 +270,9 @@ func (s *Server) fillAdminState(v *adminView) error {
 	}
 
 	// Second pass: the same grants read the other way round. From the file, not
-	// s.Store.Keyring(), so both halves of the page agree — the store can lag a
-	// grant the operator saved a moment ago by up to one poll.
+	// s.Store.Keyring(), so both halves of the page agree — the store lags a
+	// grant the operator saved a moment ago until the watcher wakes, and one
+	// typed into the file by up to two polls.
 	for i := range v.Channels {
 		for _, c := range ring.Callers() {
 			if c.Permitted(v.Channels[i].ID) {
@@ -415,7 +416,9 @@ func unmaskSecrets(submitted, original []byte) ([]byte, error) {
 
 // audit records a change and makes it live. Both are unconditional: a change
 // nobody can attribute later is barely better than no change control at all.
-func (s *Server) audit(r *http.Request, action, target string) {
+// saved is what the edit wrote, handed to reload so the store can tell this
+// save from a hand edit still being written.
+func (s *Server) audit(r *http.Request, action, target string, reload func(saved []byte), saved []byte) {
 	id, _, _ := s.Admin.Guard.Identity(r)
 	s.Log.Append(dlog.Record{
 		Kind:   "admin",
@@ -424,7 +427,7 @@ func (s *Server) audit(r *http.Request, action, target string) {
 		Detail: target,
 	})
 	s.Metrics.AdminChange(action)
-	s.Store.ReloadNow()
+	reload(saved)
 }
 
 // fail re-renders the dashboard with an error. The status is carried so a

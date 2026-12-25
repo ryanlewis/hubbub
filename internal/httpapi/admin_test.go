@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryanlewis/hubbub/internal/adminauth"
 	"github.com/ryanlewis/hubbub/internal/confedit"
@@ -1101,5 +1103,43 @@ func TestCreateFormOmitsExecWithoutTheFlag(t *testing.T) {
 	s.Admin.AllowExec = true
 	if body := adminGet(t, s, "/admin", adminEmail).Body.String(); !strings.Contains(body, `value="exec"`) {
 		t.Error("the create form hides exec even with the flag on")
+	}
+}
+
+// What the deletes leave on disk is up to the editor, and may be nothing at all.
+// The store refuses a blank file from anyone but the dashboard, so this has to
+// go through both.
+func TestDeletingTheLastEntryGoesLive(t *testing.T) {
+	s, keysPath, chansPath := adminServer(t)
+	for path, src := range map[string]string{
+		keysPath:  "[dev]\nkey = \"nh_test_key_0123456789\"\nchannels = [\"ntfy\"]\n",
+		chansPath: "[ntfy]\ntype = \"ntfy\"\nserver = \"http://127.0.0.1:1\"\ntopic = \"tst\"\n",
+	} {
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := config.NewStore(&config.Config{KeysFile: keysPath, ChannelsFile: chansPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Store = store
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go store.Watch(ctx, time.Hour) // so only the save itself can load the file
+
+	k, c := etags(t, s)
+	for path, etag := range map[string]string{"/admin/callers/dev/delete": k, "/admin/channels/ntfy/delete": c} {
+		if rec := adminPost(t, s, path, adminEmail, url.Values{"etag": {etag}, "confirm": {"1"}}); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(store.Keyring().Callers()) > 0 || len(store.Channels().IDs()) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("still live: %d callers, channels %v (keys.toml %q, channels.toml %q)",
+				len(store.Keyring().Callers()), store.Channels().IDs(), read(t, keysPath), read(t, chansPath))
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
