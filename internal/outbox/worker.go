@@ -74,6 +74,13 @@ type worker struct {
 	// seen is when this worker first saw each message that is queued. Never made from
 	// a date: only what comes straight from the clock measures anything.
 	seen map[string]time.Time
+
+	// nextSend and nextExpiry are when the pace allows another of each. Only run's
+	// goroutine uses them. Expiries have a pace too, because the clock can be wrong,
+	// at boot say: whatever a backlog would lose by that before it is corrected, it
+	// must not lose at once. It is their own, or an expired backlog would hold up the
+	// alerts behind it until those expire as well.
+	nextSend, nextExpiry time.Time
 }
 
 // verdict is the outcome of a message whose file would not unlink.
@@ -305,26 +312,18 @@ func (w *worker) run() {
 	//
 	// A direct send has a caller waiting, so it goes ahead of the queue, but only
 	// one at a time: a queued message never waits for more than one of them.
-	var paced time.Time
 	for w.ctx.Err() == nil {
 		w.sendDirect()
-		wait := time.Until(paced)
-		if wait <= 0 {
-			var name string
-			var it *Item
-			if name, it, wait = w.next(); it != nil {
-				w.process(name, it)
-				if it.expired {
-					// Nothing was sent, so there is nothing to space out. A pace for each
-					// would hold up the alerts behind them, until those expire too.
-					continue
-				}
+		name, it, wait := w.next()
+		if it != nil {
+			w.process(name, it)
+			if it.expired {
+				w.nextExpiry = time.Now().Add(w.opts.DrainPace)
+			} else if cnt, err := w.sp.count(); err == nil && cnt > 0 {
 				// Paced drain: if a backlog remains, trickle rather than storm.
-				if cnt, err := w.sp.count(); err == nil && cnt > 0 {
-					paced = time.Now().Add(w.opts.DrainPace)
-				}
-				continue
+				w.nextSend = time.Now().Add(w.opts.DrainPace)
 			}
+			continue
 		}
 		select {
 		case <-w.ctx.Done():
@@ -360,7 +359,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	w.restoreLocked()
 	wait := idleWait
 	now := time.Now()
-	parked := w.park.left(now)
+	closed := max(w.park.left(now), w.nextSend.Sub(now)) // for sends
 	var (
 		pick   string
 		pickIt *Item
@@ -402,10 +401,10 @@ func (w *worker) next() (string, *Item, time.Duration) {
 		if now.Sub(it.EnqueuedAt) > w.opts.TTL || now.Sub(w.seen[name]) > w.opts.TTL {
 			// For process() to settle. Nothing it waits for delays that: not its
 			// not-before, which a TTL lowered since can end ahead of, nor a park, nor
-			// its turn.
-			it.expired, left, turn = true, 0, 1
+			// its turn. Only the expiry before it does, and those behind go ahead.
+			it.expired, left, turn = true, w.nextExpiry.Sub(now), 1
 		} else {
-			left = max(left, parked)
+			left = max(left, closed)
 		}
 		if left > 0 {
 			wait = min(wait, left)
