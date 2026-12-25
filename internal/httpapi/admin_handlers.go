@@ -244,7 +244,7 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		page, err := maskSecrets(original)
+		page, err := editorPage(src, id)
 		if err != nil {
 			return nil, err
 		}
@@ -446,7 +446,22 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		value := tomlStringArray(granted)
+		ring, err := config.ParseKeys(src, s.Admin.Keys.Path)
+		if err != nil {
+			return nil, err
+		}
+		// In the file's own order, and only then what is new. Sorting them would
+		// move entries away from the comments beside them.
+		var channels []string
+		if c, ok := findCaller(ring, id); ok { // not if it has no key
+			channels = slices.DeleteFunc(slices.Clone(c.Channels), func(ch string) bool { return !slices.Contains(granted, ch) })
+		}
+		for _, g := range granted {
+			if !slices.Contains(channels, g) {
+				channels = append(channels, g)
+			}
+		}
+		value := tomlStringArray(channels)
 		out, err := tomledit.SetKeyInBlock(src, id, "channels", value)
 		if err != nil {
 			return nil, err

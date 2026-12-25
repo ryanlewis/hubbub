@@ -365,10 +365,8 @@ func (s *Server) fillChannels(v *adminView) error {
 		if lc, ok := live.Get(id); ok {
 			c.Type, c.Enabled = lc.Type, lc.Enabled
 		}
-		if body, err := tomledit.Body(chSrc, id); err == nil {
-			body, err = maskSecrets(body)
-			c.Body, c.Editable = string(body), err == nil
-		}
+		page, err := editorPage(chSrc, id)
+		c.Body, c.Editable = string(page), err == nil
 		v.Channels = append(v.Channels, c)
 	}
 	// The create form offers only what this deployment will actually write.
@@ -435,14 +433,35 @@ func prefixOf(key string) string {
 
 // --- masking ----------------------------------------------------------------
 
+// editorPage is a channel's settings as the editor shows them. A save starts from
+// it too, so that each mask stands for the value it stood for on the page.
+func editorPage(src []byte, id string) ([]byte, error) {
+	body, err := tomledit.Body(src, id)
+	if err != nil {
+		return nil, err
+	}
+	below, err := tomledit.Trailing(src, id)
+	if err != nil {
+		return nil, err
+	}
+	return maskSecrets(body, below)
+}
+
 // maskSecrets replaces the credentials in a channel's settings with a sentinel
 // for display, and touches nothing else, so that text sent back unchanged is the
-// text on disk.
-func maskSecrets(body []byte) ([]byte, error) {
+// text on disk. below is the comments between the settings and the next header:
+// not shown, but a password parked there still hides a value that repeats it.
+// Any further, and an unrelated setting could hide a public one by chance.
+func maskSecrets(body, below []byte) ([]byte, error) {
 	values, err := settingValues(body, channelSettings, 0)
 	if err != nil {
 		return nil, err
 	}
+	parked, err := settingValues(below, channelSettings, 0)
+	if err != nil {
+		return nil, err
+	}
+	hideRepeats(values, parked)
 	var masks []settingValue
 	for _, v := range values {
 		if v.unsure {
