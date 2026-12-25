@@ -126,6 +126,9 @@ func LoadKeys(path string) (*Keyring, error) {
 // process died between writing it and unlinking it — and it would report
 // failures against a path the operator has never seen.
 func ParseKeys(src []byte, name string) (*Keyring, error) {
+	if err := rejectCaseTwins(name, "caller", src); err != nil {
+		return nil, err
+	}
 	var entries map[string]callerTOML
 	md, err := toml.Decode(string(src), &entries)
 	if err != nil {

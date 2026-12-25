@@ -155,7 +155,11 @@ TOML because these are files a human edits under pressure, and being able to
 write down *why* a channel is parked or which machine a key belongs to — next
 to the thing itself — is worth more than the config format being exotic. A typo'd
 key fails the load rather than silently taking its default, and duplicate names
-are rejected by the parser.
+are rejected by the parser. Setting names match whatever their case, so `Type`
+works where `type` does — but one table holding both fails the load, since
+nothing says which was meant. Write them in lower case: the dashboard only edits
+that spelling, and refuses a change that would add a second one. Caller and
+channel ids are case-sensitive.
 
 ### `hubbub.toml`
 

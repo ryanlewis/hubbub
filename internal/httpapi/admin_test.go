@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1237,5 +1238,81 @@ func TestDeleteConfirmationSaysWhatHappensToTheBacklog(t *testing.T) {
 	}
 	if body := ask(); !strings.Contains(body, gone) || strings.Contains(body, kept) {
 		t.Error("deleting one channel of two drops its backlog, but the confirmation does not say so")
+	}
+}
+
+// A block has one type or it is not saved. Repeated because the decoder walks a
+// table in random order, so a single refusal proves nothing.
+func TestSettingsWithTwoSpellingsOfTypeAreRefused(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	_, c := etags(t, s)
+	adminPost(t, s, "/admin/channels", adminEmail, url.Values{"etag": {c}, "id": {"x"}, "type": {"ntfy"}})
+	before := read(t, chansPath)
+	_, c = etags(t, s)
+
+	for i := range 200 {
+		rec := adminPost(t, s, "/admin/channels/x/settings", adminEmail, url.Values{
+			"etag": {c}, "confirm": {"1"},
+			"body": {"type = \"ntfy\"\nType = \"smtp\"\nenabled = false\n"},
+		})
+		if rec.Code == http.StatusOK || read(t, chansPath) != before {
+			t.Fatalf("try %d saved a block with two types:\n%s", i, read(t, chansPath))
+		}
+		if i == 0 && !strings.Contains(html.UnescapeString(rec.Body.String()), `channel "x" sets both "Type" and "type"`) {
+			t.Errorf("the refusal does not name the two settings: %s", rec.Body.String())
+		}
+	}
+}
+
+// The dashboard writes its own lower-case spelling, so against a hand-written
+// capitalised one it has to refuse, say what to fix, and leave the file and the
+// audit log alone.
+func TestEditsRefuseToAddASecondSpelling(t *testing.T) {
+	const old, cur = "nh_oldkey_aaaa_0123456789", "nh_newkey_zzzz_0123456789"
+	const keys = "[dev]\nKey = [\"" + old + "\", \"" + cur + "\"]\nChannels = [\"ntfy\"]\n"
+	const chans = "[ntfy]\ntype = \"ntfy\"\ntopic = \"t\"\nEnabled = true\n"
+
+	for _, tc := range []struct {
+		name, path, want string
+		form             url.Values
+	}{
+		{"revoke", "/admin/callers/dev/revoke", `caller "dev" sets both "Key" and "key"`,
+			url.Values{"prefix": {prefixOf(old)}, "confirm": {"1"}}},
+		{"rotate", "/admin/callers/dev/rotate", `caller "dev" sets both "Key" and "key"`, url.Values{}},
+		{"grants", "/admin/callers/dev/grants", `caller "dev" sets both "Channels" and "channels"`, url.Values{}},
+		{"toggle", "/admin/channels/ntfy/toggle", `channel "ntfy" sets both "Enabled" and "enabled"`,
+			url.Values{"enable": {"0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, keysPath, chansPath := adminServer(t)
+			for path, src := range map[string]string{keysPath: keys, chansPath: chans} {
+				if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			k, c := etags(t, s)
+			tc.form.Set("etag", k)
+			if strings.HasPrefix(tc.path, "/admin/channels/") {
+				tc.form.Set("etag", c)
+			}
+
+			rec := adminPost(t, s, tc.path, adminEmail, tc.form)
+			page := html.UnescapeString(rec.Body.String())
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			if !strings.Contains(page, tc.want) || !strings.Contains(page, "lower case") {
+				t.Errorf("the refusal does not say what to fix: %s", page)
+			}
+			if strings.Contains(page, old) || strings.Contains(page, cur) {
+				t.Error("the refusal shows a live key")
+			}
+			if read(t, keysPath) != keys || read(t, chansPath) != chans {
+				t.Error("a refused edit was written")
+			}
+			if log := readLog(t, keysPath); len(log) != 0 {
+				t.Errorf("a refused edit was logged as done: %v", log)
+			}
+		})
 	}
 }

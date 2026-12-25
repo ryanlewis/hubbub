@@ -11,6 +11,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -97,7 +98,14 @@ func LoadConfig(path string) (*Config, error) {
 		KeysFile:           "keys.toml",
 		ChannelsFile:       "channels.toml",
 	}
-	md, err := toml.DecodeFile(path, cfg)
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := rejectCaseTwins(path, "", src); err != nil {
+		return nil, err
+	}
+	md, err := toml.Decode(string(src), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -171,8 +179,9 @@ func LoadConfig(path string) (*Config, error) {
 
 // rejectUnknown turns anything the decoder didn't consume into an error, so a
 // typo'd key is loud rather than silently ignored — the TOML equivalent of
-// DisallowUnknownFields. (Duplicate keys need no guard of their own: TOML
-// rejects them at the parser, where JSON silently kept the last one.)
+// DisallowUnknownFields. (An exact duplicate needs no guard of its own: TOML
+// rejects it at the parser, where JSON silently kept the last one. One that
+// differs only in case gets past the parser; see rejectCaseTwins.)
 func rejectUnknown(path string, md toml.MetaData) error {
 	und := md.Undecoded()
 	if len(und) == 0 {
