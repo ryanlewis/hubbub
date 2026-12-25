@@ -77,29 +77,8 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	src, cur, err := f.Read()
+	_, out, err := f.Preview(etag, edit)
 	if err != nil {
-		return nil, err
-	}
-	if etag != cur {
-		return nil, ErrConflict
-	}
-	// Never splice into a file that does not currently parse. The store keeps
-	// serving the last good config from memory while the file on disk is
-	// broken, so the dashboard can otherwise look healthy while editing
-	// rubble.
-	if err := f.Validate(src, f.Path); err != nil {
-		return nil, fmt.Errorf("%s does not currently parse, so it cannot be edited here — fix it over SSH first: %w", f.Path, err)
-	}
-
-	out, err := edit(src)
-	if err != nil {
-		return nil, err
-	}
-	// The candidate is validated in memory. Doing it through a temp file
-	// would leave a 0600 file full of credentials behind on a crash, and
-	// would report errors against a scratch path nobody recognises.
-	if err := f.Validate(out, "your edit"); err != nil {
 		return nil, err
 	}
 
@@ -121,13 +100,46 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	// which is a bigger contract than the failure it prevents.
 	if _, latest, err := f.Read(); err != nil {
 		return nil, err
-	} else if latest != cur {
+	} else if latest != etag {
 		return nil, ErrConflict
 	}
 	if err := commit(tmp, f.Path); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// Preview is Apply up to the write: it returns the file as it is and as the edit
+// would leave it, or the reason Apply would give for refusing. What an operator
+// is asked to confirm comes from here, so that they are not asked about an edit
+// which is then turned down.
+func (f *File) Preview(etag string, edit Edit) (src, out []byte, err error) {
+	src, cur, err := f.Read()
+	if err != nil {
+		return nil, nil, err
+	}
+	if etag != cur {
+		return nil, nil, ErrConflict
+	}
+	// Never splice into a file that does not currently parse. The store keeps
+	// serving the last good config from memory while the file on disk is
+	// broken, so the dashboard can otherwise look healthy while editing
+	// rubble.
+	if err := f.Validate(src, f.Path); err != nil {
+		return nil, nil, fmt.Errorf("%s does not currently parse, so it cannot be edited here — fix it over SSH first: %w", f.Path, err)
+	}
+
+	out, err = edit(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The candidate is validated in memory. Doing it through a temp file
+	// would leave a 0600 file full of credentials behind on a crash, and
+	// would report errors against a scratch path nobody recognises.
+	if err := f.Validate(out, "your edit"); err != nil {
+		return nil, nil, err
+	}
+	return src, out, nil
 }
 
 // stage writes the new contents to a temp file beside the real one and flushes

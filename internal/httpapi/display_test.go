@@ -28,6 +28,10 @@ func diffText(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return html.UnescapeString(tags.ReplaceAllString(diffOf(t, rec.Body.String()), ""))
 }
 
+// anyFile stands in for the loader where a test is about how a file is shown,
+// and has settings in it that the hub does not know.
+func anyFile([]byte, string) error { return nil }
+
 func deleteChannel(t *testing.T, s *Server, id string) *httptest.ResponseRecorder {
 	t.Helper()
 	_, c := etags(t, s)
@@ -110,6 +114,7 @@ func TestOrdinarySettingsStayReadable(t *testing.T) {
 	}
 	chans, keys := uncomment("../../example/channels.toml"), uncomment("../../example/keys.toml")
 	s, keysPath, chansPath := adminServer(t)
+	s.Admin.Channels.Validate, s.Admin.Keys.Validate = anyFile, anyFile
 	writeFile(t, chansPath, chans)
 	writeFile(t, keysPath, keys)
 
@@ -194,6 +199,7 @@ func TestUnchangedLinesInAConfirmation(t *testing.T) {
 func TestABlockThatCannotBeConfirmedIsHidden(t *testing.T) {
 	const odd = "\n[odd]\ntype = \"smtp\"\nenabled = false\nhost.a = \"0dd-one\"\nhost = \"0dd-two\" # beside\n"
 	s, _, chansPath := adminServer(t)
+	s.Admin.Channels.Validate = anyFile
 	writeFile(t, chansPath, parkedHead+"host = \"plain\"\n"+odd)
 	if _, ok := openEditor(t, s, "odd"); ok {
 		t.Error("the editor offers a block it cannot confirm")
@@ -330,6 +336,7 @@ username = "live-svc-key"
 
 func TestCredentialsBesideTheirSettingStayHidden(t *testing.T) {
 	s, keysPath, chansPath := adminServer(t)
+	s.Admin.Channels.Validate = anyFile
 	writeFile(t, keysPath, crowdedKeys)
 	writeFile(t, chansPath, crowdedChannels)
 	k, c := etags(t, s)

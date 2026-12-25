@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
 	"github.com/ryanlewis/hubbub/internal/confedit"
@@ -28,6 +31,13 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 // shortcuts; this is the independent oracle that makes trusting it safe.
 func verifiedSpan(src []byte, id string) error {
 	start, end, err := tomledit.Span(src, id)
+	if errors.Is(err, tomledit.ErrNotFound) {
+		// The hub may know it all the same, from an inline table or dotted names.
+		var file map[string]any
+		if _, bad := toml.Decode(string(src), &file); bad == nil && file[id] != nil {
+			return fmt.Errorf("%q has no [table] header of its own; edit the file by hand", id)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -45,20 +55,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 	if r.FormValue("confirm") == "1" {
 		return false
 	}
-	src, cur, err := f.Read()
-	if err != nil {
-		s.fail(w, r, err)
-		return true
-	}
-	if etag != cur {
-		s.fail(w, r, confedit.ErrConflict)
-		return true
-	}
-	if err := s.refuseBlank(f, src); err != nil {
-		s.fail(w, r, err)
-		return true
-	}
-	out, err := edit(src)
+	src, out, err := f.Preview(etag, s.unlessBlank(f, edit))
 	if err != nil {
 		s.fail(w, r, err)
 		return true
@@ -83,12 +80,16 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 
 // apply is confedit's Apply, less the one edit its validation cannot object to.
 func (s *Server) apply(f *confedit.File, etag string, edit confedit.Edit) ([]byte, error) {
-	return f.Apply(etag, func(src []byte) ([]byte, error) {
+	return f.Apply(etag, s.unlessBlank(f, edit))
+}
+
+func (s *Server) unlessBlank(f *confedit.File, edit confedit.Edit) confedit.Edit {
+	return func(src []byte) ([]byte, error) {
 		if err := s.refuseBlank(f, src); err != nil {
 			return nil, err
 		}
 		return edit(src)
-	})
+	}
 }
 
 // refuseBlank returns an error when src is a file that was emptied while the hub
@@ -173,7 +174,7 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 		// construction, so a channel with nothing but a type could never
 		// load — while a disabled one is type-checked and parked, which is
 		// exactly the state a half-configured channel should be in.
-		block := fmt.Sprintf("[%s]\ntype = %s\nenabled = false\n", id, tomlString(typ))
+		block := fmt.Sprintf("%s\ntype = %s\nenabled = false\n", tomlHeader(id), tomlString(typ))
 		return tomledit.AppendBlock(src, []byte(block)), nil
 	})
 	if err != nil {
@@ -409,7 +410,7 @@ func (s *Server) handleCallerCreate(w http.ResponseWriter, r *http.Request) {
 		// Deny by default: a new caller reaches nothing until it is granted
 		// something. An explicit empty list is legal and is not the same as
 		// omitting the field, which fails the load.
-		block := fmt.Sprintf("[%s]\nkey = %s\nchannels = []\n", id, tomlString(key))
+		block := fmt.Sprintf("%s\nkey = %s\nchannels = []\n", tomlHeader(id), tomlString(key))
 		return tomledit.AppendBlock(src, []byte(block)), nil
 	})
 	if err != nil {
@@ -587,7 +588,11 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 func chooseKey(c *config.Caller, prefix, position string) (int, error) {
 	if position != "" {
 		n, err := strconv.Atoi(position)
-		if err != nil || n < 1 || n > len(c.Keys) || prefixOf(c.Keys[n-1]) != prefix {
+		there := err == nil && n >= 1 && n <= len(c.Keys)
+		if there && garbled(prefixOf(c.Keys[n-1]), prefix) {
+			return 0, fmt.Errorf("key %d of %q has a line break or another control character near its start, which a browser does not send back as it is; edit keys.toml by hand", n, c.ID)
+		}
+		if !there || prefixOf(c.Keys[n-1]) != prefix {
 			return 0, fmt.Errorf("key %q of %q is not the one starting %s; reload the dashboard and choose the key again", position, c.ID, prefix)
 		}
 		return n - 1, nil
@@ -601,6 +606,21 @@ func chooseKey(c *config.Caller, prefix, position string) (int, error) {
 		return 0, fmt.Errorf("%q has more than one key starting %s; reload the dashboard and choose the key again", c.ID, prefix)
 	}
 	return first, nil
+}
+
+// garbled reports that a prefix with control characters in it came back changed
+// in those alone. A form turns every line break into CRLF, and a page cannot hold
+// a NUL at all.
+func garbled(prefix, back string) bool {
+	plain := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || r == unicode.ReplacementChar {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	return strings.ContainsFunc(prefix, unicode.IsControl) && prefix != back && plain(prefix) == plain(back)
 }
 
 func (s *Server) handleCallerDelete(w http.ResponseWriter, r *http.Request) {

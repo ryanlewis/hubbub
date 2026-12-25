@@ -409,7 +409,9 @@ any caller's permission list.
 
 The id also names the channel's spool directory, so it must be a single safe
 path component: letters, digits, `-`, `_` and `.`, up to 64 characters, and
-never `.` or `..`. Anything else fails the load.
+never `.` or `..`. Anything else fails the load. One with a dot in it needs
+quotes in the header, as in `["home.phone"]`; without them, TOML reads a table
+`phone` inside `home`.
 
 `enabled = false` parks a channel without deleting its credentials, and a parked
 block isn't validated — so you can strip a dead channel's settings without
@@ -797,7 +799,8 @@ Notes on how it treats your files, since they hold every credential you have:
   leaves the comment alone.
 - **It cannot write a file hubbub then fails to load.** Candidates are checked
   by the real loader before anything lands; a rejected edit shows the loader's
-  own error and leaves the file alone.
+  own error and leaves the file alone. Where an edit asks for confirmation, that
+  check comes first, so you are not shown a diff that cannot be applied.
 - **A one-click edit changes one setting.** Enable, disable, grants, rotate and
   revoke are refused, with the file left alone, if anything but the setting they
   name would change. The page then says to edit the file by hand.
@@ -818,7 +821,14 @@ Notes on how it treats your files, since they hold every credential you have:
   rather than recover.
 - **Revoke removes exactly the key you chose.** Where two keys of a caller start
   alike, the page also says which each is in the file, as in "key 2 of 3 in
-  keys.toml". A commented-out key is not counted.
+  keys.toml". A commented-out key is not counted. A key with a line break or a
+  NUL in the part shown has to be removed by hand.
+- **Some spellings are left to you.** The hub reads all of these, and the page
+  refuses to edit them: a channel or caller without a `[table]` header of its own
+  (such a channel is not listed either), one with a table inside it that stands
+  below it, like `[dev.defaults]` below `[dev]`, and, for the one-click edits, a
+  setting whose name is in quotes or capitals. With the inner table above, only
+  deleting is refused.
 - **Credentials render masked** in the settings editor; leave the mask alone to
   keep the value on disk. That holds if you add a comment beside it, move the
   line or comment it out. A save is refused, with the setting or line named, if

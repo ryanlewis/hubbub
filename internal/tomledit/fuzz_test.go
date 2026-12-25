@@ -26,6 +26,8 @@ var fuzzSeeds = [][]string{
 	{"a = ", `"""`, `\`, `"`, `\`, "\n", "#", `"""`, "#", `"""`, "\n", "enabled = ", "1"},
 	{"nan", ".", "a = ", "nan", "\n", "nan", "=", "nan", "\n"},
 	{"[[", "'", "'", "]]", "\n", "a = ", "[[", "'", "'", "]]", "\n"},
+	{"a = ", "1", "\n", "[", `"q"`, ".", "x", "]", "\n", "a = ", "1", "\n", "[", `"`, `"`, "]", "\n", "a = ", "1"},
+	{"a = ", "1", "\n", "[", `"`, "x", ".", "x", `"`, "]", "\n", "a = ", "1", "\n", "[", "x", ".", "x", "]", "\n"},
 }
 
 // addSeeds and fuzzFile turn between tokens and the bytes the fuzzer works on.
@@ -120,11 +122,6 @@ func FuzzEditorAgreesWithParser(f *testing.F) {
 		var file map[string]map[string]any
 		if _, err := toml.Decode(string(src), &file); err != nil {
 			return
-		}
-		for _, l := range scan(src) {
-			if l.structural && l.kind == kindOther && bytes.HasPrefix(bytes.TrimLeft(src[l.start:l.end], " \t"), []byte("[")) {
-				return // a header the editor does not read, like ["x".y] or [""]
-			}
 		}
 		for _, id := range IDs(src) {
 			body, err := Body(src, id)

@@ -61,8 +61,18 @@ type line struct {
 	// array is a value continuation, never a header, however much it looks
 	// like one — `[ -z "$1" ]` in a shell snippet is the case this exists for.
 	structural bool
-	id         string // kindHeader: the decoded table id
-	simple     bool   // kindHeader: a plain [x], not [[x]] and not [a.b]
+	// path and array are a kindHeader's names, unquoted, and whether it is a
+	// [[x]]. The names stay apart because ["home.phone"] is a table of its own
+	// and [home.phone] is part of [home].
+	path  []string
+	array bool
+}
+
+// simple reports whether a line is a plain [x] header, in any spelling. [[x]] is
+// an array of tables and [a.b] is a sub-table, and conflating either with [x]
+// would let an edit land on the wrong thing.
+func (l line) simple() bool {
+	return l.kind == kindHeader && len(l.path) == 1 && !l.array
 }
 
 type mlKind int
@@ -87,7 +97,7 @@ func scan(src []byte) []line {
 		raw := src[pos:end]
 		l := line{start: pos, end: end, structural: ml == mlNone && depth == 0}
 		if l.structural {
-			l.kind, l.id, l.simple = classify(raw)
+			l.kind, l.path, l.array = classify(raw)
 		} else {
 			l.kind = kindOther
 		}
@@ -199,83 +209,41 @@ func skipLiteral(b []byte, i int) int {
 	return len(b)
 }
 
-func classify(raw []byte) (lineKind, string, bool) {
+func classify(raw []byte) (kind lineKind, path []string, array bool) {
 	// A byte-order mark is only ever legal at offset 0, where it sits on the
 	// same line as the first header and would otherwise hide it.
 	t := bytes.Trim(bytes.TrimPrefix(raw, bom), " \t\r\n")
 	switch {
 	case len(t) == 0:
-		return kindBlank, "", false
+		return kindBlank, nil, false
 	case t[0] == '#':
-		return kindComment, "", false
+		return kindComment, nil, false
 	case t[0] == '[':
-		if id, simple, ok := parseHeader(t); ok {
-			return kindHeader, id, simple
+		if path, array, ok := parseHeader(t); ok {
+			return kindHeader, path, array
 		}
 	}
-	return kindOther, "", false
+	return kindOther, nil, false
 }
 
-// parseHeader reads a table header, honouring quoted keys. It reports simple
-// only for a single-part [x]: [[x]] is an array of tables and [a.b] is a
-// sub-table, and conflating either with [x] would let an edit land on the
-// wrong thing.
-func parseHeader(t []byte) (id string, simple bool, ok bool) {
-	arrayTable := at(t, 0, "[[")
-	i := 1
-	if arrayTable {
-		i = 2
+// parseHeader reads a table header, honouring quoted names.
+func parseHeader(t []byte) (path []string, array, ok bool) {
+	open, end := "[", "]"
+	if at(t, 0, "[[") {
+		open, end = "[[", "]]"
 	}
-	var parts []string
-	var cur strings.Builder
-	quoted := false
-	for i < len(t) {
-		switch c := t[i]; c {
-		case ']':
-			parts = append(parts, cur.String())
-			// Anything after the closing bracket other than whitespace or a
-			// comment means this is not a header line we understand.
-			rest := bytes.TrimLeft(t[i+1:], "] \t")
-			if len(rest) > 0 && rest[0] != '#' {
-				return "", false, false
-			}
-			id = strings.Join(parts, ".")
-			if id == "" {
-				return "", false, false
-			}
-			return id, len(parts) == 1 && !arrayTable, true
-		case '.':
-			parts = append(parts, cur.String())
-			cur.Reset()
-			i++
-		case '"':
-			end := skipBasic(t, i)
-			s, err := unquoteBasic(string(t[i:end]))
-			if err != nil {
-				return "", false, false
-			}
-			cur.WriteString(s)
-			quoted = true
-			i = end
-		case '\'':
-			end := skipLiteral(t, i)
-			if end <= i+1 {
-				return "", false, false
-			}
-			cur.WriteString(string(t[i+1 : end-1]))
-			quoted = true
-			i = end
-		case ' ', '\t':
-			i++
-		default:
-			if quoted {
-				return "", false, false
-			}
-			cur.WriteByte(c)
-			i++
-		}
+	w := walker{src: t, i: len(open)}
+	path, err := w.name()
+	if err != nil || !at(t, w.i, end) {
+		return nil, false, false
 	}
-	return "", false, false
+	// Anything after the closing bracket other than whitespace or a comment
+	// means this is not a header line we understand.
+	rest := bytes.TrimLeft(t[w.i+len(end):], " \t")
+	if len(rest) > 0 && rest[0] != '#' {
+		return nil, false, false
+	}
+	return path, end == "]]", true
 }
 
 // unquoteBasic leans on the TOML parser rather than hand-rolling escape
@@ -294,8 +262,8 @@ func unquoteBasic(s string) (string, error) {
 func IDs(src []byte) []string {
 	var ids []string
 	for _, l := range scan(src) {
-		if l.structural && l.kind == kindHeader && l.simple {
-			ids = append(ids, l.id)
+		if l.simple() {
+			ids = append(ids, l.path[0])
 		}
 	}
 	return ids
@@ -325,27 +293,23 @@ func Span(src []byte, id string) (start, end int, err error) {
 	lines := scan(src)
 	h := -1
 	for i, l := range lines {
-		if !l.structural || l.kind != kindHeader {
-			continue
-		}
-		if l.id == id {
-			if !l.simple {
-				return 0, 0, fmt.Errorf("%w: %q is an array of tables or a sub-table", ErrUnsupported, id)
-			}
+		switch {
+		case l.kind != kindHeader || l.path[0] != id:
+		case l.simple() && h >= 0:
+			// The parser refuses the file, but its text is still shown.
+			return 0, 0, fmt.Errorf("%w: %q is defined twice; edit the file by hand", ErrUnsupported, id)
+		case l.simple():
 			h = i
-			break
+		case len(l.path) == 1:
+			return 0, 0, fmt.Errorf("%w: %q is an array of tables; edit the file by hand", ErrUnsupported, id)
+		case h >= 0:
+			// Refuse a table that owns sub-tables. Splicing [x] while [x.y] lives
+			// further down would edit half an entity and leave the rest orphaned.
+			return 0, 0, fmt.Errorf("%w: %q owns the sub-table %q; edit the file by hand", ErrUnsupported, id, strings.Join(l.path, "."))
 		}
 	}
 	if h < 0 {
 		return 0, 0, fmt.Errorf("%w: %q", ErrNotFound, id)
-	}
-
-	// Refuse a table that owns sub-tables. Splicing [x] while [x.y] lives
-	// further down would edit half an entity and leave the rest orphaned.
-	for _, l := range lines[h+1:] {
-		if l.structural && l.kind == kindHeader && strings.HasPrefix(l.id, id+".") {
-			return 0, 0, fmt.Errorf("%w: %q owns the sub-table %q", ErrUnsupported, id, l.id)
-		}
 	}
 
 	first := h
@@ -383,7 +347,7 @@ func BodySpan(src []byte, id string) (start, end int, err error) {
 		return 0, 0, err
 	}
 	for _, l := range lines {
-		if l.structural && l.kind == kindHeader && l.id == id && l.start >= blockStart {
+		if l.start >= blockStart && l.simple() && l.path[0] == id {
 			return l.end, max(l.end, blockEnd), nil
 		}
 	}
