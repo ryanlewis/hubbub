@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"sort"
@@ -18,6 +19,9 @@ type Channel struct {
 	Type    string
 	Enabled bool
 	Adapter adapter.Adapter
+	// Settings tells one version of an enabled block from another. A digest,
+	// because the block holds credentials.
+	Settings [sha256.Size]byte
 }
 
 // ChannelSet is the immutable parsed channels file; swapped atomically.
@@ -150,7 +154,13 @@ func ParseChannels(src []byte, name string) (*ChannelSet, error) {
 			set.byID[id] = ch
 			continue
 		}
-		decode := func(v any) error { return md.PrimitiveDecode(prim, v) }
+		decode := func(v any) error {
+			err := md.PrimitiveDecode(prim, v)
+			// Of an adapter's plain struct. A pointer in it would print as an
+			// address, and look like a change on every reload.
+			ch.Settings = sha256.Sum256(fmt.Appendf(nil, "%#v", v))
+			return err
+		}
 		a, err := adapter.New(env.Type, id, decode)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)

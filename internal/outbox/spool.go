@@ -27,8 +27,15 @@ type Item struct {
 	// AttemptedAt is what the clock said when NotBefore was set. Without it a
 	// not-before can't be told from one that a since corrected clock wrote.
 	AttemptedAt time.Time `json:"attemptedAt,omitzero"`
-	EnqueuedAt  time.Time `json:"enqueuedAt"`
-	Test        bool      `json:"test,omitempty"`
+	// ParkedUntil is set if the last attempt was refused for a rate limit: how
+	// long that parks the whole channel, as of AttemptedAt. NotBefore can be
+	// earlier, because it ends with the message's own TTL.
+	ParkedUntil time.Time `json:"parkedUntil,omitzero"`
+	// Refusals is how many attempts met a rate limit. More than one costs the
+	// message its place in the queue; see next. Attempts counts every failure.
+	Refusals   int       `json:"refusals,omitempty"`
+	EnqueuedAt time.Time `json:"enqueuedAt"`
+	Test       bool      `json:"test,omitempty"`
 }
 
 // Filenames sort lexicographically into delivery order:

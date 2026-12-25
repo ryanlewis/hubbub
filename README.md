@@ -289,9 +289,11 @@ the config load: Go's SMTP client won't transmit credentials over a bare
 connection anyway, so the channel would look configured and fail every send.
 
 `rate_limit_cooldown` (default `15m`) is how long to park the channel after a
-`4xx` that names a send limit. SMTP has no `Retry-After`, and the generic retry
-backoff tops out at five minutes — which against a provider's daily quota is
-just a busier way to keep being refused.
+`4xx` that names a send limit, such as "too many messages" or "rate limited". A
+full mailbox, a fault at the server or a bare "try again later" is retried with
+the usual backoff, and holds back only its own message. SMTP has no
+`Retry-After`, and the generic retry backoff tops out at five minutes — which
+against a provider's daily quota is just a busier way to keep being refused.
 
 For iCloud specifically: `password` must be an [app-specific
 password](https://support.apple.com/en-us/102654), `from` must be your iCloud
@@ -844,10 +846,18 @@ apply until a restart).
   news beats stale news), and drain paced and oldest-first on recovery. Setting
   the clock back does not make them wait for it to catch up.
 - **Retries stay on the same channel.** Timeouts, network errors and `5xx` are
-  retried with backoff; `4xx` never is. A `429` re-queues honouring `Retry-After`
-  as a not-before, floored at 30s. A clock that is set forward, or a suspend, can
-  end that wait early. There is no cross-channel fallback — that would bypass
-  the permission boundary.
+  retried with backoff; `4xx` never is. There is no cross-channel fallback — that
+  would bypass the permission boundary.
+- **A rate limit parks the whole channel.** After a `429` nothing is sent on that
+  channel, test sends included, for as long as `Retry-After` asks: at least 30s,
+  at most `queueTTL`. Email waits out `rate_limit_cooldown`. New alerts are
+  `queued` meanwhile and still expire on time, other channels carry on, and a
+  restart does not end the wait. Changing the channel's own settings does, but not
+  if you change them while the hub is down, or if the hub restarts while the
+  channel is disabled. Then change a setting while the channel is enabled. A clock
+  that is set forward, or a suspend, can end the wait early. Alerts that were
+  refused more than once lose their place: they go out after the others, and can
+  expire if the channel stays at its limit.
 - **Adapters fit the message to the channel**, truncating with a marker rather
   than letting the channel reject an over-length body. ntfy takes slightly less
   than the API does: a message of exactly 4096 bytes, or a long one dense with

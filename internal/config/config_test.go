@@ -483,3 +483,24 @@ url = "https://hc-ping.com/uuid"
 		t.Errorf("response_window = %v, want 2.5s", cfg.ResponseWindow)
 	}
 }
+
+// The outbox ends a rate limit's wait when a channel's own settings change, and
+// goes by this to tell.
+func TestSettingsFollowTheirOwnChannelOnly(t *testing.T) {
+	settings := func(a, b string) [2][32]byte {
+		t.Helper()
+		set, err := ParseChannels([]byte(fmt.Sprintf(
+			"# note\n[a]\ntype = \"ntfy\"\nserver = \"http://127.0.0.1\"\ntopic = %q\n[b]\ntype = \"ntfy\"\nserver = \"http://127.0.0.1\"\ntopic = %q\n", a, b)), "channels.toml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return [2][32]byte{set.byID["a"].Settings, set.byID["b"].Settings}
+	}
+	was, now := settings("one", "one"), settings("one", "two")
+	if was[0] != now[0] {
+		t.Error("a's settings changed with b's")
+	}
+	if was[1] == now[1] {
+		t.Error("b's settings did not change")
+	}
+}

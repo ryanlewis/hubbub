@@ -556,6 +556,19 @@ func TestSMTPClassifiesReplyCodes(t *testing.T) {
 		{"4xx data is retryable", map[string]string{"DATA": "421 4.3.2 shutting down"}, KindRetryable},
 		{"a send limit is rate limited", map[string]string{"MAIL": "452 4.5.3 too many messages this hour"}, KindRateLimited},
 		{"a quota notice is rate limited", map[string]string{"RCPT": "450 4.7.1 daily sending limit exceeded"}, KindRateLimited},
+		{"a login limit is rate limited", map[string]string{"AUTH": "454 4.7.0 Too many sign-in attempts, try again later."}, KindRateLimited},
+		{"an unusual rate is rate limited", map[string]string{"BODY": "421 4.7.28 Gmail has detected an unusual amount of unsolicited email originating from your IP address."}, KindRateLimited},
+		{"rate limited by name", map[string]string{"BODY": "421 4.7.0 email sent from your IP address has been temporarily rate limited."}, KindRateLimited},
+		{"a sending rate is rate limited", map[string]string{"BODY": "454 Throttling failure: Maximum sending rate exceeded."}, KindRateLimited},
+		{"a daily quota is rate limited", map[string]string{"BODY": "454 Throttling failure: Daily message quota exceeded."}, KindRateLimited},
+		{"too much mail is rate limited", map[string]string{"MAIL": "450 4.7.1 Error: too much mail from 192.0.2.1"}, KindRateLimited},
+		{"a system fault is retryable", map[string]string{"BODY": "451 4.3.0 Temporary local problem, try again later"}, KindRetryable},
+		{"a system fault is retryable whatever it says", map[string]string{"MAIL": "452 4.3.1 too many messages in the queue"}, KindRetryable},
+		{"a full mailbox is retryable", map[string]string{"RCPT": "452 4.2.2 mailbox over quota"}, KindRetryable},
+		{"a full mailbox without a code is retryable", map[string]string{"RCPT": "452 user over quota"}, KindRetryable},
+		{"a busy mailbox is retryable", map[string]string{"RCPT": "450 4.2.1 The user is receiving mail too quickly, sending limit reached"}, KindRetryable},
+		{"greylisting is retryable", map[string]string{"RCPT": "451 4.7.1 Greylisted, please try again later"}, KindRetryable},
+		{"too many recipients is retryable", map[string]string{"RCPT": "452 4.5.3 Your message has too many recipients"}, KindRetryable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Driven over STARTTLS with credentials, so the AUTH step is a

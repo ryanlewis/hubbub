@@ -107,6 +107,13 @@ spec follows.
   it; setting it forward, or a suspend, can cut a `Retry-After` short, on purpose:
   an early try costs a refusal, a late one can cost the alert. Make one with
   `newHold` only, and store the time it was set with any date kept on disk.
+- A rate limit sets `worker.park`, a hold on every send of the channel but not on
+  expiry. It is stored with the refused message (`Item.ParkedUntil`), so it is
+  forgotten after a restart if that message is gone. A plain backoff holds its own
+  message only. A message refused more than once (`Item.Refusals`) goes after those
+  refused less, or one that a server never takes would be the only one ever tried.
+  A reload that changes the channel's own settings (`ChannelRuntime.Settings`, a
+  digest) lets go of the park and of what is stored of it; no other reload may.
 - `enqueue` writes first and evicts second, so a failed write drops nothing.
   One alert evicts at most `evictPerAlert`, since its caller is waiting.
 - Retry classification lives in the adapter, not the worker: adapters return
