@@ -30,8 +30,9 @@ import (
 // Written against net/smtp rather than a mailer library, on purpose. What a
 // library adds here is API sugar over four stdlib packages that already do the
 // work — net/smtp for the conversation, mime/multipart for the body,
-// mime/quotedprintable for the encoding, mime for the header words — and the
-// module graph stays at two entries.
+// mime/quotedprintable for the encoding, net/mail for the addresses — and the
+// module graph stays at two entries. Only the text headers have an encoder here;
+// headerText says why.
 //
 // The one thing net/smtp does not give us is context: smtp.SendMail dials,
 // talks and returns with no way to cancel, so the per-attempt timeout the
@@ -431,7 +432,7 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 		header("X-Priority", p.xPriority)
 	}
 	if len(n.Tags) > 0 {
-		header("Keywords", headerText("Keywords", strings.Join(n.Tags, ", ")))
+		header("Keywords", headerText("Keywords", n.Tags...))
 	}
 	header("Content-Type", `multipart/alternative; boundary="`+mw.Boundary()+`"`)
 	msg.WriteString("\r\n")
@@ -448,27 +449,34 @@ func (a *smtpAdapter) compose(n notify.Notification) ([]byte, error) {
 // 5322 asks for 78 on the others, and a server may refuse one over 998.
 const maxHeaderLine = 76
 
-// writeHeader folds a field at its spaces. The first word stays beside the name
-// even if it is too long for that line, so that no line holds a name and nothing
-// else.
+// writeHeader folds a field where one space separates two words. Next to a second
+// space a mail reader would lose one of them, and a long run of spaces could end
+// up as a line of its own, which RFC 5322 forbids. The first word stays beside the
+// name even if it is too long for that line.
 func writeHeader(b *bytes.Buffer, name, value string) {
-	b.WriteString(name + ":")
-	used := len(name) + 1
-	for i, word := range strings.Split(value, " ") {
-		if i > 0 && used+1+len(word) > maxHeaderLine {
-			b.WriteString("\r\n")
-			used = 0
+	line, from := name+": "+value, len(name)+2
+	for len(line) > maxHeaderLine {
+		// The last such space that leaves the line short enough, or else the first.
+		fold := 0
+		for i := from; i < len(line)-1 && (fold == 0 || i <= maxHeaderLine); i++ {
+			if line[i] == ' ' && line[i-1] != ' ' && line[i+1] != ' ' {
+				fold = i
+			}
 		}
-		b.WriteString(" " + word)
-		used += 1 + len(word)
+		if fold == 0 {
+			break
+		}
+		b.WriteString(line[:fold] + "\r\n")
+		line, from = line[fold:], 1
 	}
-	b.WriteString("\r\n")
+	b.WriteString(line + "\r\n")
 }
 
-// headerText makes a caller's text fit for a header: as it is if a mail reader
-// gets it back that way, and in RFC 2047 encoded words if not. That is anything
-// outside printable ASCII, spaces that folding or trimming would lose, and text
-// that looks like an encoded word itself.
+// headerText makes a caller's texts fit for a header, as a list if there are more
+// than one: as they are if a mail reader gets them back that way, and in RFC 2047
+// encoded words if not. That is anything outside printable ASCII, a space at either
+// end, and what looks like an encoded word itself. The spaces matter in every text
+// of a list: beside the one after the comma they would leave nowhere to fold.
 //
 // It is also what makes header injection impossible here: a title carrying a CR
 // or LF comes out as =0D=0A inside an encoded word instead of starting a header
@@ -477,9 +485,11 @@ func writeHeader(b *bytes.Buffer, name, value string) {
 //
 // mime.QEncoding looks only for the first of the three, and does not leave room
 // for the field's name on the first line.
-func headerText(name, s string) string {
+func headerText(name string, texts ...string) string {
+	s := strings.Join(texts, ", ")
 	odd := func(r rune) bool { return r < ' ' || r > '~' }
-	if !strings.ContainsFunc(s, odd) && !strings.Contains(s, "=?") && strings.Join(strings.Fields(s), " ") == s {
+	spaced := func(text string) bool { return strings.Trim(text, " ") != text }
+	if !strings.ContainsFunc(s, odd) && !strings.Contains(s, "=?") && !slices.ContainsFunc(texts, spaced) {
 		return s
 	}
 	const start, end = "=?utf-8?q?", "?="

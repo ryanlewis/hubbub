@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/mail"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -30,6 +31,10 @@ func randomText(rnd *rand.Rand, size int) string {
 	}
 	return notify.TruncateBytes(b.String(), size, "")
 }
+
+// singleSpace is where a line can be folded: next to another space, a mail reader
+// would lose one of them.
+var singleSpace = regexp.MustCompile(`[^ ] [^ ]`)
 
 // checkHeaders checks the top of a composed mail as it goes on the wire, and that
 // a mail reader gets back what was sent.
@@ -57,9 +62,12 @@ func checkHeaders(t *testing.T, a *smtpAdapter, n notify.Notification) {
 		if len(line) > 998 {
 			t.Errorf("%d octets, over the limit: %q", len(line), line)
 		}
-		// A name and one word that is too long by itself is all that may pass 78.
-		if len(line) > 78 && strings.Count(strings.TrimSpace(line), " ") > 1 {
+		text := strings.TrimSpace(strings.TrimPrefix(line, field+":"))
+		if len(line) > 78 && singleSpace.MatchString(text) {
 			t.Errorf("%d octets and not folded: %q", len(line), line)
+		}
+		if len(line) > 76 && strings.Contains(line, "=?") && (field == "Subject" || field == "Keywords") {
+			t.Errorf("%d octets, over the limit with an encoded word: %q", len(line), line)
 		}
 		for word := range strings.FieldsSeq(line) {
 			if strings.HasPrefix(word, "=?") && (!strings.HasSuffix(word, "?=") || len(word) > 75) {
@@ -131,7 +139,7 @@ func TestSMTPHeadersSurviveAnyTitleAndTags(t *testing.T) {
 func TestSMTPLongestHeaders(t *testing.T) {
 	a := smtpTo(t, newFakeSMTP(t, smtpScript{}, nil), "")
 	for name, char := range map[string]string{
-		"ascii": "x", "accented": "é", "cjk": "漢", "emoji": "👩", "spaced": " x", "blank": "  x ",
+		"ascii": "x", "accented": "é", "cjk": "漢", "emoji": "👩", "spaced": " x", "blank": "  x ", "double": "x  ",
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := mailNote()
@@ -146,6 +154,11 @@ func TestSMTPLongestHeaders(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nowhere to fold", func(t *testing.T) {
+		n := mailNote()
+		n.Tags = append([]string{"x"}, slices.Repeat([]string{" " + strings.Repeat("x", notify.MaxTagLen-1)}, notify.MaxTags-1)...)
+		checkHeaders(t, a, n)
+	})
 }
 
 // TestSMTPPlainHeadersStayReadable: what needs no encoding gets none, since a mail
@@ -157,9 +170,31 @@ func TestSMTPPlainHeadersStayReadable(t *testing.T) {
 	if err := smtpTo(t, srv, "").Send(context.Background(), n); err != nil {
 		t.Fatal(err)
 	}
-	const want = "Subject: [HIGH] Backup of /srv/borg to the second disk failed: 14 files\r\n could not be read, exit 1\r\n"
-	if raw := srv.body(t); !strings.Contains(raw, want) || !strings.Contains(raw, "Keywords: borg, cron\r\n") {
+	const fold = "Subject: [HIGH] Backup of /srv/borg to the second disk failed: 14 files\r\n could not be read, exit 1\r\n"
+	if raw := srv.body(t); !strings.Contains(raw, fold) || !strings.Contains(raw, "Keywords: borg, cron\r\n") {
 		t.Errorf("got:\n%s", raw)
+	}
+
+	// As date prints it on the first nine days of a month.
+	srv = newFakeSMTP(t, smtpScript{}, nil)
+	n.Title, n.Tags = "Backup failed Fri Dec  5", []string{"disk  full", "cron"}
+	if err := smtpTo(t, srv, "").Send(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	if raw := srv.body(t); !strings.Contains(raw, "Subject: [HIGH] Backup failed Fri Dec  5\r\n") || !strings.Contains(raw, "Keywords: disk  full, cron\r\n") {
+		t.Errorf("got:\n%s", raw)
+	}
+}
+
+// TestSMTPSpacesInTheSenderName: a line of white space alone would end the headers
+// for some mail readers, and may not be sent.
+func TestSMTPSpacesInTheSenderName(t *testing.T) {
+	a := smtpTo(t, newFakeSMTP(t, smtpScript{}, nil), "")
+	for _, name := range []string{
+		"a" + strings.Repeat(" ", 200) + "b", strings.Repeat(" ", 200) + "b", "a" + strings.Repeat(" ", 200), strings.Repeat("a  b ", 60),
+	} {
+		a.fromHeader = (&mail.Address{Name: name, Address: a.fromAddr}).String()
+		checkHeaders(t, a, mailNote())
 	}
 }
 
