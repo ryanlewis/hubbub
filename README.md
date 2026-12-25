@@ -583,31 +583,55 @@ One item per notification **per channel** — a fan-out to two channels is two
 items sharing a `requestId`. Outcomes use the same vocabulary as the send
 response, and are as settled as the log knows them: a notification that answered
 `202 queued` shows up here with whatever its delivery eventually was, and
-`settledAt` says when that was decided (empty when the outcome was already final
-at accept time). `ts` is when it was accepted, not when a retry finally landed,
-so a message stays where it belongs in the timeline. Every field is always
-present; a `title` is empty only when the accept line has already scrolled out of
-the read window and just its settled outcome remains.
+`settledAt` says when that was decided (empty when the send response already had
+the final outcome). `ts` is when hubbub answered the send and logged it: up to
+`response_window` after it came in, and not when a retry finally landed, so a
+message stays where it belongs in the timeline. Every field is always present; a
+`title` is empty only when the request line has already scrolled out of the read
+window and just its settled outcome remains.
 
 | Parameter | Default | Notes |
 |---|---|---|
 | `limit` | `50` | 1–500. Outside that is a `400`, not a clamp — an answer silently cut to the maximum is indistinguishable from the log holding only that many |
-| `since` | *(none)* | RFC3339. Keeps what has *changed* since then — accepted after it, or settled after it |
+| `since` | *(none)* | RFC3339. Keeps what has *changed* since then — logged after it, or settled after it |
 | `channel` | *(none)* | One channel id. Not checked against the current config, since a channel deleted this morning still has history |
 
-**To poll**, pass `since` set to the newest `ts` you hold and check `truncated`.
-Timestamps are published at millisecond precision and compared at that same
-precision, so the row you name is excluded rather than handed back on every poll
-for ever. `truncated: true` means the limit cut *older* matching rows off the
-answer — raise `limit` and ask again before advancing your cursor, or those rows
-are gone for good. An item you have already seen reappears if its outcome
+**To poll**, pass `since` set to the newest time you have been given, counting
+both `ts` and `settledAt` of every item, and check `truncated`. After an empty
+answer, keep the `since` you had. Going by `ts` alone hands an item that settled
+late back on every poll until something newer comes in. Timestamps are published
+at millisecond precision and compared at that same precision, so the row you
+name is excluded, and whatever is logged after you asked gets a later time, so
+nothing falls between two polls. The exception is a rotation of the log: what
+was logged between your last poll and the rotation is in the rotated file only.
+
+`truncated: true` means the limit cut *older* matching rows off the answer —
+raise `limit` and ask again before advancing your cursor, or those rows are gone
+for good. At `500`, advance all the same; what is lost then can include the late
+outcome of an old item. An item you have already seen reappears if its outcome
 settled since: it keeps its original `ts` and gains a `settledAt`, which is the
 only way a `failed` that arrived two hours late ever reaches a cursor that has
-long passed the accept time.
+long passed its `ts`.
+
+**If the hub's clock is set back** by up to a minute, the log stays at its last
+time until the clock has caught up. By more, the log follows the clock, and the
+service log says so once, with both times. What is logged from then on comes
+back on every poll, and counts towards `limit`, until you hold a time later than
+any from before. Leave `since` where it is until then, and skip what you already
+have: the same `requestId`, `channel` and `outcome`.
+
+The hub knows of the step only from the last 32 MB of the log. If the log is
+rotated before the clock has caught up, or the step lies further back than that,
+start again without `since`, or you are given nothing until the clock has passed
+yours. With a clock that had been far ahead, rotate the log and then do the
+same: it ends the repeats, but what was logged up to the rotation is then in the
+rotated file only.
 
 Unknown query parameters are rejected with `400`, for the same reason unknown
 body fields are: a misspelled `chanel=` that quietly returns everything is a
-filter the caller believes is applied.
+filter the caller believes is applied. So is a query string that does not parse,
+such as `channel=%zz` or `channel=email;limit=5`. Of a parameter given twice, the
+first one counts.
 
 **This is admin-scoped, and a valid key is not enough.** Reading takes a key
 granted `recent = true` in [`keys.toml`](#keystoml--callers-and-permissions), or
@@ -944,12 +968,16 @@ operator refused for the address they used counts the same way.
 Label values are channel ids and outcomes only — never caller ids or payload
 content.
 
-**The delivery log** is JSONL, one line per notification at accept time plus a
-terminal line for anything that settles later, and separate lines for auth
+**The delivery log** is JSONL, one line per notification as it is answered plus
+a terminal line for anything that settles later, and separate lines for auth
 failures, rate caps, dashboard changes and delivery-log reads (`kind: "read"`,
 carrying the caller or operator that read it and the query they ran — reading
-everyone's notifications is worth attributing, the same as changing a grant). It is append-only and greppable; give it a `logrotate`
-unit, since an unbounded log filling a small disk is itself a silent failure.
+everyone's notifications is worth attributing, the same as changing a grant). It
+is append-only and greppable; give it a `logrotate` unit, since an unbounded log
+filling a small disk is itself a silent failure. A write cut short by a full
+disk or a crash leaves a piece of a line in the file for good; the next record
+starts on a line of its own, and a script that reads the file should skip the
+piece, as `/v1/recent` does.
 
 Rotate it with **`copytruncate`**. hubbub opens the log once at startup and holds
 that descriptor, so the default rename-and-create rotation leaves it writing into

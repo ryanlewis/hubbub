@@ -184,7 +184,7 @@
       "get": {
         "operationId": "recent",
         "summary": "Recent deliveries, newest first.",
-        "description": "A read of the hub's delivery log: what came in, which channel it went to and how it ended up. One item per notification *per channel* — a fan-out to two channels is two items sharing a `requestId`.\n\nOutcomes are reported as settled as the log knows them, so a notification that answered `202 queued` appears here with whatever its delivery eventually was.\n\n**Admin-scoped, and holding a valid key is not enough.** The log carries every caller's titles and caller ids, so reading it takes a key granted `recent = true` in `keys.toml` — or, from a browser, an operator identity this hub's admin allowlist permits. A key that can only send gets a `403`. Every read, refused or served, is recorded in the log it reads.\n\n**To poll:** send `since` set to the newest `ts` you already hold, and check `truncated` — when it is true the answer was cut to `limit` and the *oldest* matching rows were dropped, so raise `limit` and ask again before advancing your cursor. An item resurfaces if its outcome settles after you last saw it, keeping its original `ts` and gaining a `settledAt`.\n\nThe read covers the tail of the log, not its whole history; older entries stay in the file for `grep`. Unknown query parameters are rejected rather than ignored, so a misspelled filter cannot silently return everything.",
+        "description": "A read of the hub's delivery log: what came in, which channel it went to and how it ended up. One item per notification *per channel* — a fan-out to two channels is two items sharing a `requestId`.\n\nOutcomes are reported as settled as the log knows them, so a notification that answered `202 queued` appears here with whatever its delivery eventually was.\n\n**Admin-scoped, and holding a valid key is not enough.** The log carries every caller's titles and caller ids, so reading it takes a key granted `recent = true` in `keys.toml` — or, from a browser, an operator identity this hub's admin allowlist permits. A key that can only send gets a `403`. Every read, refused or served, is recorded in the log it reads.\n\n**To poll:** send `since` set to the newest time you already hold, counting both `ts` and `settledAt` of every item, and check `truncated` — when it is true the answer was cut to `limit` and the *oldest* matching rows were dropped, so raise `limit` and ask again before advancing your cursor. An item resurfaces if its outcome settles after you last saw it, keeping its original `ts` and gaining a `settledAt`.\n\nThe read covers the tail of the log, not its whole history; older entries stay in the file for `grep`. Unknown query parameters, and a query string that does not parse, are rejected rather than ignored, so a misspelled filter cannot silently return everything. Of a parameter given twice, the first one counts.",
         "parameters": [
           {
             "name": "limit",
@@ -200,7 +200,7 @@
           {
             "name": "since",
             "in": "query",
-            "description": "RFC3339 timestamp. Keeps only items that have *changed* since this instant — accepted after it, or settled after it. Pass the `ts` of the newest item you already hold: timestamps are published at millisecond precision and compared at the same precision, so the row you name is excluded rather than returned again on every poll.",
+            "description": "RFC3339 timestamp. Keeps only items that have *changed* since this instant — logged after it, or settled after it. Pass the newest `ts` or `settledAt` you already hold, whichever is later: timestamps are published at millisecond precision and compared at the same precision, so the row you name is excluded rather than returned again on every poll. The README says what to expect if the hub's clock is set back.",
             "schema": {
               "type": "string",
               "format": "date-time"
@@ -253,7 +253,7 @@
             }
           },
           "400": {
-            "description": "An unknown query parameter, an unparseable `since`, or a `limit` outside 1–500.",
+            "description": "A query string that does not parse, an unknown query parameter, an unparseable `since`, or a `limit` outside 1–500.",
             "content": {
               "application/json": {
                 "schema": {
@@ -508,12 +508,12 @@
           "ts": {
             "type": "string",
             "format": "date-time",
-            "description": "When the notification was accepted, RFC3339 in UTC at millisecond precision — not when a retry finally settled it. A message that queued at 09:00 and delivered at 11:00 still sorts under 09:00, because that is when it was news. This is the value to pass back as `since`."
+            "description": "When the hub answered the send and logged it, RFC3339 in UTC at millisecond precision: at most a response window after the notification came in, and not when a retry finally settled it. A message that queued at 09:00 and delivered at 11:00 still sorts under 09:00, because that is when it was news. To poll, pass back the newest of this and `settledAt` as `since`."
           },
           "settledAt": {
             "type": "string",
             "format": "date-time",
-            "description": "When a later delivery attempt fixed this outcome, or `\"\"` if the outcome was already final when the notification was accepted. `since` filters on this where it is set, so an outcome settled hours after the fact still reaches a caller whose cursor has moved past `ts`."
+            "description": "When a later delivery attempt fixed this outcome, or `\"\"` if the send response already had the final outcome. `since` filters on this where it is set, so an outcome settled hours after the fact still reaches a caller whose cursor has moved past `ts`."
           },
           "requestId": {
             "type": "string",
@@ -529,11 +529,11 @@
           },
           "title": {
             "type": "string",
-            "description": "The sanitised title as delivered. Empty when the notification's accept line has already scrolled out of the read window and only its settled outcome remains."
+            "description": "The sanitised title as delivered. Empty when the notification's request line has already scrolled out of the read window and only its settled outcome remains."
           },
           "priority": {
             "type": "string",
-            "description": "The priority it was sent with, or empty where the accept line is no longer in the window. Display only, exactly as on the way in."
+            "description": "The priority it was sent with, or empty where the request line is no longer in the window. Display only, exactly as on the way in."
           },
           "outcome": {
             "type": "string",

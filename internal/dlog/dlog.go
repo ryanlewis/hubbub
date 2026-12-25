@@ -1,15 +1,17 @@
-// Package dlog is the JSONL delivery log: one line per notification at
-// accept time, a second terminal line for queued outcomes, plus auth-failure,
+// Package dlog is the JSONL delivery log: one line per notification as it is
+// answered, a second terminal line for queued outcomes, plus auth-failure,
 // rate-cap, admin-change and log-read lines. Always encoder-built (never
 // hand-concatenated); content is already control-char-stripped at ingest.
 package dlog
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -45,6 +47,12 @@ type Record struct {
 type Logger struct {
 	mu sync.Mutex
 	f  file
+	// last is the time of the newest line in the file, and read whether anyone has
+	// looked at the file since. See stamp.
+	last time.Time
+	read bool
+	// warned is whether the operator has been told that the clock is behind last.
+	warned bool
 }
 
 // file is the *os.File behind a Logger, as far as it is used. Tests put a disk that
@@ -69,15 +77,34 @@ func Open(path string) (*Logger, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Logger{f: f}, nil
+	l := &Logger{f: f}
+	l.last = l.lastTime()
+	l.warnIfBehind(time.Now().UTC())
+	return l, nil
+}
+
+// lastTime is the time of the newest line in the file, so that a clock set back while
+// hubbub was not running is treated as one set back while it was. A file that cannot
+// be read is no reason not to start: it may still take new lines.
+func (l *Logger) lastTime() time.Time {
+	buf, _, _, _ := l.tail(initialTailBytes)
+	for _, line := range slices.Backward(bytes.Split(buf, []byte{'\n'})) {
+		var r Record
+		if json.Unmarshal(line, &r) == nil && !r.Time.IsZero() {
+			return r.Time.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 func (l *Logger) Append(r Record) {
 	if l == nil {
 		return
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if r.Time.IsZero() {
-		r.Time = time.Now().UTC()
+		r.Time = l.stamp(time.Now)
 	}
 	line, err := json.Marshal(r)
 	if err != nil {
@@ -85,12 +112,15 @@ func (l *Logger) Append(r Record) {
 		return
 	}
 	line = append(line, '\n')
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.midLine() {
 		line = append([]byte{'\n'}, line...)
 	}
-	if _, err := l.f.Write(line); err != nil {
+	n, err := l.f.Write(line)
+	// Only the newline may be missing from a line that can be read.
+	if n >= len(line)-1 {
+		l.wrote(r.Time)
+	}
+	if err != nil {
 		slog.Error("delivery log write failed", "err", err)
 		return
 	}
@@ -104,6 +134,62 @@ func (l *Logger) Append(r Record) {
 			slog.Error("delivery log sync failed", "err", err)
 		}
 	}
+}
+
+// maxHold is how far the clock may be behind the last line before the log follows it.
+// It covers an ordinary correction. A clock that was years ahead must not leave every
+// line after it with a wrong time.
+const maxHold = time.Minute
+
+// stamp is the time for the line about to be written. Someone polling the log asks
+// for what is newer than the newest time they were given, so a line that goes in
+// after they looked must not carry a time they already have, or an earlier one: they
+// would never be told of it. Hence under the lock, not before waiting for it, and
+// hence a clock that is set back is not followed until it has caught up, within
+// maxHold.
+//
+// Nor may a line share its millisecond, which is all a reader sees of a time, with
+// one that has been read already; it gets the next one. That millisecond is waited
+// for. Taking it in advance would let a reader that never pauses carry the log ahead
+// of the clock, in the end by more than maxHold.
+//
+// Caller holds l.mu.
+func (l *Logger) stamp(clock func() time.Time) time.Time {
+	// UTC also drops the monotonic reading. Comparing by that would not notice that
+	// the clock was set back.
+	now, floor := clock().UTC(), l.last
+	if l.read {
+		floor = floor.Truncate(timeResolution).Add(timeResolution)
+		if wait := floor.Sub(now); wait > 0 && l.last.Sub(now) <= maxHold {
+			// Everyone else waits meanwhile, so never for the clock to catch up.
+			time.Sleep(min(wait, timeResolution))
+			now = clock().UTC()
+		}
+	}
+	if l.last.Sub(now) <= maxHold && now.Before(floor) {
+		return floor
+	}
+	return now
+}
+
+// wrote notes the time of a line that is in the file. One that did not get there must
+// leave no trace: parseRecent sees a clock set back only between two lines of the file,
+// and a last time that no line has would make one step look like two smaller ones.
+// Caller holds l.mu.
+func (l *Logger) wrote(t time.Time) {
+	l.warnIfBehind(t)
+	l.last, l.read, l.warned = t, false, false
+}
+
+// warnIfBehind tells the operator, once, that the clock was set back too far to hold
+// the last time.
+func (l *Logger) warnIfBehind(now time.Time) {
+	if l.warned || l.last.Sub(now) <= maxHold {
+		return
+	}
+	l.warned = true
+	slog.Warn("clock set back, delivery log follows it: pollers of /v1/recent get items again until the clock has passed the last time; to end that, rotate the log and have them start again without since",
+		"last", l.last, "now", now)
 }
 
 // midLine reports whether the file ends part-way through a line, as after a write
