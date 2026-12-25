@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
@@ -195,6 +196,18 @@ func newTestWorker(t *testing.T, dir string, fa adapter.Adapter, opts Options) (
 	return w, reg
 }
 
+// run starts the worker, and ends it with the test. One that went on would still be
+// writing while the test's directory is removed, or into a log that a later test
+// has captured.
+func run(t *testing.T, w *worker) {
+	t.Helper()
+	go w.run()
+	t.Cleanup(func() {
+		w.stop()
+		<-w.done
+	})
+}
+
 func note(id string) notify.Notification {
 	return notify.Notification{Title: "t", Message: "m", Priority: notify.PriorityDefault, RequestID: id, CallerID: "test"}
 }
@@ -202,19 +215,14 @@ func note(id string) notify.Notification {
 func TestDeliverResolvesWaiter(t *testing.T) {
 	dir := t.TempDir()
 	w, reg := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
-	go w.run()
+	run(t, w)
 
 	outcomes := reg.Add("r_1", []string{"ch"})
 	if err := w.enqueue(note("r_1"), false); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case o := <-outcomes:
-		if !o.OK || o.Status != "ok" {
-			t.Errorf("outcome = %+v", o)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no outcome within window")
+	if o := <-outcomes; !o.OK || o.Status != "ok" {
+		t.Errorf("outcome = %+v", o)
 	}
 	if cnt, _ := w.sp.count(); cnt != 0 {
 		t.Errorf("spool should be empty, has %d", cnt)
@@ -225,7 +233,7 @@ func TestPermanentFailureResolvesFailed(t *testing.T) {
 	dir := t.TempDir()
 	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Permanent("bad topic") }}
 	w, reg := newTestWorker(t, dir, fa, testOpts(dir))
-	go w.run()
+	run(t, w)
 
 	outcomes := reg.Add("r_2", []string{"ch"})
 	_ = w.enqueue(note("r_2"), false)
@@ -239,83 +247,89 @@ func TestPermanentFailureResolvesFailed(t *testing.T) {
 }
 
 func TestRetryableStaysSpooledWithBackoff(t *testing.T) {
-	dir := t.TempDir()
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("gateway 503") }}
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir))
-	go w.run()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("gateway 503") }}
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+		run(t, w)
 
-	_ = w.enqueue(note("r_3"), false)
-	time.Sleep(300 * time.Millisecond)
+		_ = w.enqueue(note("r_3"), false)
+		time.Sleep(300 * time.Millisecond)
 
-	names, _ := w.sp.list()
-	if len(names) != 1 {
-		t.Fatalf("spool = %v, want 1 item", names)
-	}
-	it, err := w.sp.load(names[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if it.Attempts < 1 {
-		t.Errorf("attempts = %d, want >=1", it.Attempts)
-	}
-	if !it.NotBefore.After(time.Now().Add(10 * time.Second)) {
-		t.Errorf("notBefore = %v, want ~30s out", it.NotBefore)
-	}
+		names, _ := w.sp.list()
+		if len(names) != 1 {
+			t.Fatalf("spool = %v, want 1 item", names)
+		}
+		it, err := w.sp.load(names[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.Attempts < 1 {
+			t.Errorf("attempts = %d, want >=1", it.Attempts)
+		}
+		if !it.NotBefore.After(time.Now().Add(10 * time.Second)) {
+			t.Errorf("notBefore = %v, want ~30s out", it.NotBefore)
+		}
+	})
 }
 
 func TestRateLimitedSetsNotBefore(t *testing.T) {
-	dir := t.TempDir()
-	nb := time.Now().Add(time.Hour).UTC()
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.RateLimited(nb, "429") }}
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir))
-	go w.run()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		nb := time.Now().Add(time.Hour).UTC()
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.RateLimited(nb, "429") }}
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+		run(t, w)
 
-	_ = w.enqueue(note("r_4"), false)
-	time.Sleep(300 * time.Millisecond)
+		_ = w.enqueue(note("r_4"), false)
+		time.Sleep(300 * time.Millisecond)
 
-	names, _ := w.sp.list()
-	if len(names) != 1 {
-		t.Fatalf("spool = %v, want 1 item", names)
-	}
-	it, _ := w.sp.load(names[0])
-	if !it.NotBefore.Equal(nb) {
-		t.Errorf("notBefore = %v, want %v (Retry-After honoured as not-before)", it.NotBefore, nb)
-	}
-	fa.mu.Lock()
-	calls := len(fa.calls)
-	fa.mu.Unlock()
-	if calls != 1 {
-		t.Errorf("adapter called %d times; 429 is terminal per attempt", calls)
-	}
+		names, _ := w.sp.list()
+		if len(names) != 1 {
+			t.Fatalf("spool = %v, want 1 item", names)
+		}
+		it, _ := w.sp.load(names[0])
+		if !it.NotBefore.Equal(nb) {
+			t.Errorf("notBefore = %v, want %v (Retry-After honoured as not-before)", it.NotBefore, nb)
+		}
+		fa.mu.Lock()
+		calls := len(fa.calls)
+		fa.mu.Unlock()
+		if calls != 1 {
+			t.Errorf("adapter called %d times; 429 is terminal per attempt", calls)
+		}
+	})
 }
 
 func TestTTLExpiryDropsWithLogLine(t *testing.T) {
-	dir := t.TempDir()
-	opts := testOpts(dir)
-	opts.TTL = 50 * time.Millisecond
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("still down") }}
-	w, _ := newTestWorker(t, dir, fa, opts)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(dir)
+		opts.TTL = 50 * time.Millisecond
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("still down") }}
+		w, _ := newTestWorker(t, dir, fa, opts)
 
-	// Pre-spool an item already past its TTL.
-	it := &Item{Notification: note("r_5"), Channel: "ch", EnqueuedAt: time.Now().Add(-time.Minute), NotBefore: time.Now().Add(-time.Minute)}
-	if _, err := w.sp.put(it); err != nil {
-		t.Fatal(err)
-	}
-	go w.run()
-	time.Sleep(300 * time.Millisecond)
-
-	if cnt, _ := w.sp.count(); cnt != 0 {
-		t.Error("expired item must be dropped")
-	}
-	var found bool
-	for _, r := range readLog(t, dir) {
-		if r.Kind == "terminal" && r.RequestID == "r_5" && r.Outcome == "dropped: expired" {
-			found = true
+		// Pre-spool an item already past its TTL.
+		it := &Item{Notification: note("r_5"), Channel: "ch", EnqueuedAt: time.Now().Add(-time.Minute), NotBefore: time.Now().Add(-time.Minute)}
+		if _, err := w.sp.put(it); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !found {
-		t.Error("expiry must settle in the delivery log (nothing dropped without a log line)")
-	}
+		run(t, w)
+		time.Sleep(300 * time.Millisecond)
+
+		if cnt, _ := w.sp.count(); cnt != 0 {
+			t.Error("expired item must be dropped")
+		}
+		var found bool
+		for _, r := range readLog(t, dir) {
+			if r.Kind == "terminal" && r.RequestID == "r_5" && r.Outcome == "dropped: expired" {
+				found = true
+			}
+		}
+		if !found {
+			t.Error("expiry must settle in the delivery log (nothing dropped without a log line)")
+		}
+	})
 }
 
 func TestEvictOldestWhenFull(t *testing.T) {
@@ -441,27 +455,32 @@ func TestEvictionSkipsAnAlreadyDeliveredItem(t *testing.T) {
 // process() ever reaches the expiry check, so the caller's 202 settled hours
 // after the message was contractually dead.
 func TestRateLimitedNotBeforeIsCappedAtTheTTL(t *testing.T) {
-	dir := t.TempDir()
-	opts := testOpts(dir)
-	opts.TTL = time.Minute
-	fa := &fakeAdapter{fn: func(notify.Notification) error {
-		return adapter.RateLimited(time.Now().Add(24*time.Hour), "429")
-	}}
-	w, _ := newTestWorker(t, dir, fa, opts)
-	go w.run()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(dir)
+		opts.TTL = time.Minute
+		fa := &fakeAdapter{fn: func(notify.Notification) error {
+			return adapter.RateLimited(time.Now().Add(24*time.Hour), "429")
+		}}
+		w, _ := newTestWorker(t, dir, fa, opts)
+		run(t, w)
 
-	_ = w.enqueue(note("r_rl"), false)
-	time.Sleep(300 * time.Millisecond)
+		_ = w.enqueue(note("r_rl"), false)
+		time.Sleep(300 * time.Millisecond)
 
-	names, _ := w.sp.list()
-	if len(names) != 1 {
-		t.Fatalf("spool = %v, want the message still queued", names)
-	}
-	it, _ := w.sp.load(names[0])
-	deadline := it.EnqueuedAt.Add(opts.TTL)
-	if it.NotBefore.After(deadline) {
-		t.Errorf("notBefore = %v, past the TTL deadline %v: the message outlives its own expiry", it.NotBefore, deadline)
-	}
+		names, _ := w.sp.list()
+		if len(names) != 1 {
+			t.Fatalf("spool = %v, want the message still queued", names)
+		}
+		it, _ := w.sp.load(names[0])
+		if it.Attempts == 0 {
+			t.Fatal("no attempt was made, so nothing set a not-before")
+		}
+		deadline := it.EnqueuedAt.Add(opts.TTL)
+		if it.NotBefore.After(deadline) {
+			t.Errorf("notBefore = %v, past the TTL deadline %v: the message outlives its own expiry", it.NotBefore, deadline)
+		}
+	})
 }
 
 // A rewrite that fails leaves the old, already-past not-before on disk. Unless
@@ -471,27 +490,29 @@ func TestBackoffSurvivesAFailedRewrite(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	dir := t.TempDir()
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.RateLimited(time.Now(), "429") }}
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir))
-	spoolDir := filepath.Join(dir, "ch")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.RateLimited(time.Now(), "429") }}
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+		spoolDir := filepath.Join(dir, "ch")
 
-	_ = w.enqueue(note("r_rw"), false)
-	// Read+execute only: the item can be read, but no rewrite can land.
-	if err := os.Chmod(spoolDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(spoolDir, 0o700) })
+		_ = w.enqueue(note("r_rw"), false)
+		// Read+execute only: the item can be read, but no rewrite can land.
+		if err := os.Chmod(spoolDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(spoolDir, 0o700) })
 
-	go w.run()
-	time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
+		run(t, w)
+		time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
 
-	fa.mu.Lock()
-	calls := len(fa.calls)
-	fa.mu.Unlock()
-	if calls != 1 {
-		t.Errorf("adapter called %d times; a backoff whose rewrite failed must still be honoured", calls)
-	}
+		fa.mu.Lock()
+		calls := len(fa.calls)
+		fa.mu.Unlock()
+		if calls != 1 {
+			t.Errorf("adapter called %d times; a backoff whose rewrite failed must still be honoured", calls)
+		}
+	})
 }
 
 func TestRegistryResolveAfterCancel(t *testing.T) {
@@ -513,140 +534,148 @@ func TestRegistryResolveAfterCancel(t *testing.T) {
 // as "dropped: evicted" reports a failure for a message the upstream is about
 // to accept, so the caller retries and the phone buzzes twice.
 func TestEvictionSkipsTheInFlightItem(t *testing.T) {
-	dir := t.TempDir()
-	opts := testOpts(dir)
-	opts.CapPerChannel = 1
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(dir)
+		opts.CapPerChannel = 1
 
-	release := make(chan struct{})
-	started := make(chan struct{}, 2)
-	fa := &fakeAdapter{fn: func(notify.Notification) error {
-		started <- struct{}{}
-		<-release
-		return nil
-	}}
-	w, reg := newTestWorker(t, dir, fa, opts)
+		release := make(chan struct{})
+		started := make(chan struct{}, 2)
+		fa := &fakeAdapter{fn: func(notify.Notification) error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}}
+		w, reg := newTestWorker(t, dir, fa, opts)
 
-	outA := reg.Add("r_a", []string{"ch"})
-	if err := w.enqueue(note("r_a"), false); err != nil {
-		t.Fatal(err)
-	}
-	go w.run()
-	<-started // r_a is now inside Send, with its spool file still on disk
-
-	// A second message arrives with the spool at cap.
-	if err := w.enqueue(note("r_b"), false); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
-
-	select {
-	case o := <-outA:
-		if o.Status != "ok" {
-			t.Errorf("in-flight message settled as %q, want ok", o.Status)
+		outA := reg.Add("r_a", []string{"ch"})
+		if err := w.enqueue(note("r_a"), false); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no outcome for the in-flight message")
-	}
-	for _, r := range readLog(t, dir) {
-		if r.RequestID == "r_a" && r.Outcome == "dropped: evicted" {
-			t.Error("the in-flight message was evicted mid-delivery")
+		run(t, w)
+		<-started // r_a is now inside Send, with its spool file still on disk
+
+		// A second message arrives with the spool at cap.
+		if err := w.enqueue(note("r_b"), false); err != nil {
+			t.Fatal(err)
 		}
-	}
+		close(release)
+
+		select {
+		case o := <-outA:
+			if o.Status != "ok" {
+				t.Errorf("in-flight message settled as %q, want ok", o.Status)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("no outcome for the in-flight message")
+		}
+		for _, r := range readLog(t, dir) {
+			if r.RequestID == "r_a" && r.Outcome == "dropped: evicted" {
+				t.Error("the in-flight message was evicted mid-delivery")
+			}
+		}
+	})
 }
 
 // "Retry-After: 0" and dates already in the past both parse to "now". Without
 // a floor the worker re-fires at DrainPace against the server that just
 // throttled it.
 func TestRateLimitedFloorsAnImmediateRetryAfter(t *testing.T) {
-	dir := t.TempDir()
-	fa := &fakeAdapter{fn: func(notify.Notification) error {
-		return adapter.RateLimited(time.Now(), "429")
-	}}
-	w, _ := newTestWorker(t, dir, fa, testOpts(dir))
-	go w.run()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		fa := &fakeAdapter{fn: func(notify.Notification) error {
+			return adapter.RateLimited(time.Now(), "429")
+		}}
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+		run(t, w)
 
-	_ = w.enqueue(note("r_rl"), false)
-	time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
+		_ = w.enqueue(note("r_rl"), false)
+		time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
 
-	fa.mu.Lock()
-	calls := len(fa.calls)
-	fa.mu.Unlock()
-	if calls != 1 {
-		t.Errorf("adapter called %d times; a non-positive Retry-After must still back off", calls)
-	}
-	names, _ := w.sp.list()
-	if len(names) != 1 {
-		t.Fatalf("spool = %v, want the message still queued", names)
-	}
-	it, _ := w.sp.load(names[0])
-	if !it.NotBefore.After(time.Now().Add(20 * time.Second)) {
-		t.Errorf("notBefore = %v, want the 30s floor applied", it.NotBefore)
-	}
+		fa.mu.Lock()
+		calls := len(fa.calls)
+		fa.mu.Unlock()
+		if calls != 1 {
+			t.Errorf("adapter called %d times; a non-positive Retry-After must still back off", calls)
+		}
+		names, _ := w.sp.list()
+		if len(names) != 1 {
+			t.Fatalf("spool = %v, want the message still queued", names)
+		}
+		it, _ := w.sp.load(names[0])
+		if !it.NotBefore.After(time.Now().Add(20 * time.Second)) {
+			t.Errorf("notBefore = %v, want the 30s floor applied", it.NotBefore)
+		}
+	})
 }
 
 // The TTL is flat: a test send that can't be delivered must age out like any
 // other message rather than occupying a spool slot indefinitely.
 func TestTestSendsExpireLikeAnythingElse(t *testing.T) {
-	dir := t.TempDir()
-	opts := testOpts(dir)
-	opts.TTL = 50 * time.Millisecond
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("still down") }}
-	w, _ := newTestWorker(t, dir, fa, opts)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		opts := testOpts(dir)
+		opts.TTL = 50 * time.Millisecond
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("still down") }}
+		w, _ := newTestWorker(t, dir, fa, opts)
 
-	it := &Item{
-		Notification: note("r_test"), Channel: "ch", Test: true,
-		EnqueuedAt: time.Now().Add(-time.Hour), NotBefore: time.Now().Add(-time.Hour),
-	}
-	if _, err := w.sp.put(it); err != nil {
-		t.Fatal(err)
-	}
-	go w.run()
-	time.Sleep(300 * time.Millisecond)
+		it := &Item{
+			Notification: note("r_test"), Channel: "ch", Test: true,
+			EnqueuedAt: time.Now().Add(-time.Hour), NotBefore: time.Now().Add(-time.Hour),
+		}
+		if _, err := w.sp.put(it); err != nil {
+			t.Fatal(err)
+		}
+		run(t, w)
+		time.Sleep(300 * time.Millisecond)
 
-	if cnt, _ := w.sp.count(); cnt != 0 {
-		t.Error("an expired test send must be dropped, not kept forever")
-	}
+		if cnt, _ := w.sp.count(); cnt != 0 {
+			t.Error("an expired test send must be dropped, not kept forever")
+		}
+	})
 }
 
 // A corrupt file is deleted (with its log line, recovered from the filename);
 // a file that merely won't read right now is left alone. Under fd exhaustion
 // the old code deleted an entire backlog in one scan.
 func TestUnreadableSpoolItemSurvivesButCorruptOneDrops(t *testing.T) {
-	dir := t.TempDir()
-	w, _ := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
-	spoolDir := filepath.Join(dir, "ch")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		w, _ := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
+		spoolDir := filepath.Join(dir, "ch")
 
-	corrupt := "1-00000000000000000001-r_corrupt.json"
-	if err := os.WriteFile(filepath.Join(spoolDir, corrupt), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	unreadable := "1-00000000000000000002-r_locked.json"
-	if err := os.WriteFile(filepath.Join(spoolDir, unreadable), []byte(`{"channel":"ch"}`), 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(filepath.Join(spoolDir, unreadable), 0o600) })
-
-	go w.run()
-	time.Sleep(200 * time.Millisecond)
-
-	if _, err := os.Stat(filepath.Join(spoolDir, corrupt)); !os.IsNotExist(err) {
-		t.Error("a corrupt item should be dropped")
-	}
-	var logged bool
-	for _, r := range readLog(t, dir) {
-		if r.RequestID == "r_corrupt" && r.Outcome == "dropped: corrupt" {
-			logged = true
+		corrupt := "1-00000000000000000001-r_corrupt.json"
+		if err := os.WriteFile(filepath.Join(spoolDir, corrupt), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !logged {
-		t.Error("a corrupt drop still needs its terminal log line (id recovered from the filename)")
-	}
-	if os.Geteuid() == 0 {
-		return // root ignores file permissions
-	}
-	if _, err := os.Stat(filepath.Join(spoolDir, unreadable)); err != nil {
-		t.Error("a transient read failure must leave the message queued, not delete it")
-	}
+		unreadable := "1-00000000000000000002-r_locked.json"
+		if err := os.WriteFile(filepath.Join(spoolDir, unreadable), []byte(`{"channel":"ch"}`), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(filepath.Join(spoolDir, unreadable), 0o600) })
+
+		run(t, w)
+		time.Sleep(200 * time.Millisecond)
+
+		if _, err := os.Stat(filepath.Join(spoolDir, corrupt)); !os.IsNotExist(err) {
+			t.Error("a corrupt item should be dropped")
+		}
+		var logged bool
+		for _, r := range readLog(t, dir) {
+			if r.RequestID == "r_corrupt" && r.Outcome == "dropped: corrupt" {
+				logged = true
+			}
+		}
+		if !logged {
+			t.Error("a corrupt drop still needs its terminal log line (id recovered from the filename)")
+		}
+		if os.Geteuid() == 0 {
+			return // root ignores file permissions
+		}
+		if _, err := os.Stat(filepath.Join(spoolDir, unreadable)); err != nil {
+			t.Error("a transient read failure must leave the message queued, not delete it")
+		}
+	})
 }
 
 // Delivered, but the spool file wouldn't unlink: the send must not repeat
@@ -655,38 +684,40 @@ func TestDeliveredItemThatCannotBeRemovedIsNotResent(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	dir := t.TempDir()
-	w, reg := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
-	spoolDir := filepath.Join(dir, "ch")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		w, reg := newTestWorker(t, dir, &fakeAdapter{}, testOpts(dir))
+		spoolDir := filepath.Join(dir, "ch")
 
-	outcomes := reg.Add("r_stuck", []string{"ch"})
-	if err := w.enqueue(note("r_stuck"), false); err != nil {
-		t.Fatal(err)
-	}
-	// Read+execute only: the file can be read and written, but not unlinked.
-	if err := os.Chmod(spoolDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(spoolDir, 0o700) })
-
-	go w.run()
-	select {
-	case o := <-outcomes:
-		if !o.OK {
-			t.Fatalf("outcome = %+v, want ok (the send really happened)", o)
+		outcomes := reg.Add("r_stuck", []string{"ch"})
+		if err := w.enqueue(note("r_stuck"), false); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no outcome")
-	}
-	time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
+		// Read+execute only: the file can be read and written, but not unlinked.
+		if err := os.Chmod(spoolDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(spoolDir, 0o700) })
 
-	fa := w.adapter.Load().a.(*fakeAdapter)
-	fa.mu.Lock()
-	calls := len(fa.calls)
-	fa.mu.Unlock()
-	if calls != 1 {
-		t.Errorf("adapter called %d times; an un-removable delivered item must not be re-sent", calls)
-	}
+		run(t, w)
+		select {
+		case o := <-outcomes:
+			if !o.OK {
+				t.Fatalf("outcome = %+v, want ok (the send really happened)", o)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("no outcome")
+		}
+		time.Sleep(300 * time.Millisecond) // ~300 DrainPace ticks
+
+		fa := w.adapter.Load().a.(*fakeAdapter)
+		fa.mu.Lock()
+		calls := len(fa.calls)
+		fa.mu.Unlock()
+		if calls != 1 {
+			t.Errorf("adapter called %d times; an un-removable delivered item must not be re-sent", calls)
+		}
+	})
 }
 
 // The engine disowns a worker before its sweeps claim anything, so an item that
@@ -827,41 +858,43 @@ func newTestEngineWith(t *testing.T, opts Options, log *dlog.Logger) (*Engine, *
 // settles the backlog and cleans up. Without the second half those messages
 // sit on disk forever, frozen at "queued" in the log.
 func TestDisabledKeepsSpoolButRemovedIsPurged(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("down") }}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("down") }}
 
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Enqueue(note("r_gone"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond) // let the attempt fail and re-spool
-
-	chDir := filepath.Join(dir, "spool", "ch")
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(chDir); err != nil {
-		t.Fatal("disabling a channel must not purge its spool — that's a pause, not a purge")
-	}
-
-	if err := e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: false}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(chDir); !os.IsNotExist(err) {
-		t.Error("a removed channel's spool dir should be cleaned up")
-	}
-	var settled bool
-	for _, r := range readLog(t, dir) {
-		if r.RequestID == "r_gone" && r.Outcome == "dropped: channel removed" {
-			settled = true
+		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !settled {
-		t.Error("a removed channel's backlog must be settled in the log, not abandoned")
-	}
+		if err := e.Enqueue(note("r_gone"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // let the attempt fail and re-spool
+
+		chDir := filepath.Join(dir, "spool", "ch")
+		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(chDir); err != nil {
+			t.Fatal("disabling a channel must not purge its spool — that's a pause, not a purge")
+		}
+
+		if err := e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: false}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(chDir); !os.IsNotExist(err) {
+			t.Error("a removed channel's spool dir should be cleaned up")
+		}
+		var settled bool
+		for _, r := range readLog(t, dir) {
+			if r.RequestID == "r_gone" && r.Outcome == "dropped: channel removed" {
+				settled = true
+			}
+		}
+		if !settled {
+			t.Error("a removed channel's backlog must be settled in the log, not abandoned")
+		}
+	})
 }
 
 // Disabling stops the worker that would otherwise apply the TTL, so without a
@@ -907,27 +940,29 @@ func TestDisabledChannelBacklogStillExpires(t *testing.T) {
 // The signal context is cancelled first, as main does: that alone must not reach
 // the attempt, whose upstream may already have the message.
 func TestShutdownWaitsForInFlightDelivery(t *testing.T) {
-	dir := t.TempDir()
-	ctx, signalled := context.WithCancel(context.Background())
-	defer signalled()
-	e := NewEngine(ctx, testOpts(filepath.Join(dir, "spool")), NewRegistry(), testLogger(t, dir), metrics.New())
-	fa := newHeldAdapter(nil)
-	startHeldSend(t, e, fa, "r_late")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		ctx, signalled := context.WithCancel(context.Background())
+		defer signalled()
+		e := NewEngine(ctx, testOpts(filepath.Join(dir, "spool")), NewRegistry(), testLogger(t, dir), metrics.New())
+		fa := newHeldAdapter(nil)
+		startHeldSend(t, e, fa, "r_late")
 
-	signalled()
-	done := async(func() { e.Shutdown(2 * time.Second) })
-	select {
-	case <-done:
-		t.Fatal("Shutdown returned while a delivery was still in flight")
-	case <-time.After(100 * time.Millisecond):
-	}
+		signalled()
+		done := async(func() { e.Shutdown(2 * time.Second) })
+		select {
+		case <-done:
+			t.Fatal("Shutdown returned while a delivery was still in flight")
+		case <-time.After(100 * time.Millisecond):
+		}
 
-	close(fa.release)
-	waitFor(t, done, "Shutdown never returned")
-	wantOutcomes(t, dir, "r_late", "ok")
-	if n := queued(t, dir, "ch"); n != 0 {
-		t.Errorf("%d messages still spooled: the next start would deliver it again", n)
-	}
+		close(fa.release)
+		waitFor(t, done, "Shutdown never returned")
+		wantOutcomes(t, dir, "r_late", "ok")
+		if n := queued(t, dir, "ch"); n != 0 {
+			t.Errorf("%d messages still spooled: the next start would deliver it again", n)
+		}
+	})
 }
 
 // A channel id is joined straight into a spool path. `".."` aimed a worker's
@@ -1023,50 +1058,52 @@ func spoolItem(t *testing.T, dir, channel, reqID string, age time.Duration) *spo
 // An empty channels.toml at startup makes every spool on disk an orphan, and
 // used to settle and delete the lot before anyone could put the file back.
 func TestEmptyChannelSetKeepsTheBacklog(t *testing.T) {
-	dir := t.TempDir()
-	kept := spoolItem(t, dir, "back", "r_back", time.Minute)
-	spoolItem(t, dir, "gone", "r_gone", time.Minute)
-	spoolItem(t, dir, "gone", "r_stale", 2*time.Hour) // testOpts TTL is 1h
-	e, _ := newTestEngine(t, dir)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		kept := spoolItem(t, dir, "back", "r_back", time.Minute)
+		spoolItem(t, dir, "gone", "r_gone", time.Minute)
+		spoolItem(t, dir, "gone", "r_stale", 2*time.Hour) // testOpts TTL is 1h
+		e, _ := newTestEngine(t, dir)
 
-	if err := e.SetChannels(nil); err != nil {
-		t.Fatal(err)
-	}
-	if recs := readLog(t, dir); len(recs) != 0 {
-		t.Fatalf("an empty channel set settled messages: %+v", recs)
-	}
-
-	// Kept is not kept for ever: the TTL still applies with no channel to own it.
-	e.reapDisabled()
-	if got := outcomeOf(t, dir, "r_stale"); got != "dropped: expired" {
-		t.Errorf("expired message settled as %q, want dropped: expired", got)
-	}
-	if n := len(readLog(t, dir)); n != 1 {
-		t.Errorf("the sweep settled %d messages, want only the expired one", n)
-	}
-
-	// The first real set decides the rest.
-	fa := &fakeAdapter{}
-	if err := e.SetChannels([]ChannelRuntime{{ID: "back", Enabled: true, Adapter: fa}}); err != nil {
-		t.Fatal(err)
-	}
-	if got := outcomeOf(t, dir, "r_gone"); got != "dropped: channel removed" {
-		t.Errorf("message for a removed channel settled as %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "spool", "gone")); !os.IsNotExist(err) {
-		t.Error("the removed channel's spool dir should be cleaned up")
-	}
-	for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_back") == ""; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the message for the restored channel was never delivered")
+		if err := e.SetChannels(nil); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if got := outcomeOf(t, dir, "r_back"); got != "ok" {
-		t.Errorf("message for the restored channel settled as %q, want ok", got)
-	}
-	if n, _ := kept.count(); n != 0 {
-		t.Errorf("%d messages left in the restored channel's spool", n)
-	}
+		if recs := readLog(t, dir); len(recs) != 0 {
+			t.Fatalf("an empty channel set settled messages: %+v", recs)
+		}
+
+		// Kept is not kept for ever: the TTL still applies with no channel to own it.
+		e.reapDisabled()
+		if got := outcomeOf(t, dir, "r_stale"); got != "dropped: expired" {
+			t.Errorf("expired message settled as %q, want dropped: expired", got)
+		}
+		if n := len(readLog(t, dir)); n != 1 {
+			t.Errorf("the sweep settled %d messages, want only the expired one", n)
+		}
+
+		// The first real set decides the rest.
+		fa := &fakeAdapter{}
+		if err := e.SetChannels([]ChannelRuntime{{ID: "back", Enabled: true, Adapter: fa}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := outcomeOf(t, dir, "r_gone"); got != "dropped: channel removed" {
+			t.Errorf("message for a removed channel settled as %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "spool", "gone")); !os.IsNotExist(err) {
+			t.Error("the removed channel's spool dir should be cleaned up")
+		}
+		for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_back") == ""; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the message for the restored channel was never delivered")
+			}
+		}
+		if got := outcomeOf(t, dir, "r_back"); got != "ok" {
+			t.Errorf("message for the restored channel settled as %q, want ok", got)
+		}
+		if n, _ := kept.count(); n != 0 {
+			t.Errorf("%d messages left in the restored channel's spool", n)
+		}
+	})
 }
 
 // A purge can fail part-way, leaving messages under an id nothing configures
@@ -1122,52 +1159,54 @@ func TestVerdictAfterStopIsRecorded(t *testing.T) {
 		"removed":  func(e *Engine) { _ = e.SetChannels(removed) },
 	}
 	for name, tc := range map[string]struct {
-		verdict  error
+		verdict  func() error
 		outcome  string // "" when the message is to be tried again
 		earliest time.Duration
 	}{
-		"delivered":    {nil, "ok", 0},
-		"permanent":    {adapter.Permanent("bad topic"), "failed: bad topic", 0},
-		"retryable":    {adapter.Retryable("gateway 503"), "", 25 * time.Second},
-		"rate limited": {adapter.RateLimited(time.Now().Add(10*time.Minute), "slow down"), "", 9 * time.Minute},
+		"delivered":    {func() error { return nil }, "ok", 0},
+		"permanent":    {func() error { return adapter.Permanent("bad topic") }, "failed: bad topic", 0},
+		"retryable":    {func() error { return adapter.Retryable("gateway 503") }, "", 25 * time.Second},
+		"rate limited": {func() error { return adapter.RateLimited(time.Now().Add(10*time.Minute), "slow down") }, "", 9 * time.Minute},
 	} {
 		for how, stop := range stops {
 			t.Run(name+"/"+how, func(t *testing.T) {
-				dir := t.TempDir()
-				e, _ := newTestEngine(t, dir)
-				fa := newHeldAdapter(tc.verdict)
-				startHeldSend(t, e, fa, "r_1")
-				w := e.workers["ch"]
-				done := async(func() { stop(e) })
-				waitUntil(t, e, "the stop", func() bool { return w.ctx.Err() != nil })
-				close(fa.release)
-				waitFor(t, done, "the stop never finished")
+				synctest.Test(t, func(t *testing.T) {
+					dir := t.TempDir()
+					e, _ := newTestEngine(t, dir)
+					fa := newHeldAdapter(tc.verdict())
+					startHeldSend(t, e, fa, "r_1")
+					w := e.workers["ch"]
+					done := async(func() { stop(e) })
+					waitUntil(t, e, "the stop", func() bool { return w.ctx.Err() != nil })
+					close(fa.release)
+					waitFor(t, done, "the stop never finished")
 
-				switch {
-				case tc.outcome != "":
-					wantOutcomes(t, dir, "r_1", tc.outcome)
-				case how == "removed":
-					// Nobody is left to try again, so the purge settles it.
-					wantOutcomes(t, dir, "r_1", "dropped: channel removed")
-				default:
-					wantOutcomes(t, dir, "r_1")
-					sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
-					names, _ := sp.list()
-					if len(names) != 1 {
-						t.Fatalf("%d messages spooled, want the one to try again", len(names))
+					switch {
+					case tc.outcome != "":
+						wantOutcomes(t, dir, "r_1", tc.outcome)
+					case how == "removed":
+						// Nobody is left to try again, so the purge settles it.
+						wantOutcomes(t, dir, "r_1", "dropped: channel removed")
+					default:
+						wantOutcomes(t, dir, "r_1")
+						sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+						names, _ := sp.list()
+						if len(names) != 1 {
+							t.Fatalf("%d messages spooled, want the one to try again", len(names))
+						}
+						it, err := sp.load(names[0])
+						if err != nil {
+							t.Fatal(err)
+						}
+						if it.Attempts != 1 || time.Until(it.NotBefore) < tc.earliest {
+							t.Errorf("attempts = %d, not before %v from now; the next worker would press on regardless", it.Attempts, time.Until(it.NotBefore))
+						}
+						return
 					}
-					it, err := sp.load(names[0])
-					if err != nil {
-						t.Fatal(err)
+					if n := queued(t, dir, "ch"); n != 0 {
+						t.Errorf("%d messages still spooled after a terminal outcome", n)
 					}
-					if it.Attempts != 1 || time.Until(it.NotBefore) < tc.earliest {
-						t.Errorf("attempts = %d, not before %v from now; the next worker would press on regardless", it.Attempts, time.Until(it.NotBefore))
-					}
-					return
-				}
-				if n := queued(t, dir, "ch"); n != 0 {
-					t.Errorf("%d messages still spooled after a terminal outcome", n)
-				}
+				})
 			})
 		}
 	}
@@ -1176,107 +1215,115 @@ func TestVerdictAfterStopIsRecorded(t *testing.T) {
 // A send that outlasts the allowance is cut off with nothing learnt about it, so
 // the next start has to find the message exactly as it was.
 func TestShutdownCutsOffASendThatOutlastsIt(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(nil)
-	opts := testOpts("")
-	startHeldSend(t, e, fa, "r_hung")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(nil)
+		opts := testOpts("")
+		startHeldSend(t, e, fa, "r_hung")
 
-	start := time.Now()
-	waitFor(t, async(func() { e.Shutdown(50 * time.Millisecond) }), "Shutdown never returned")
-	if took := time.Since(start); took >= opts.AttemptTimeout {
-		t.Errorf("Shutdown took %v, so it waited for the attempt's own timeout", took)
-	}
-	wantOutcomes(t, dir, "r_hung")
-	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
-	names, _ := sp.list()
-	if len(names) != 1 {
-		t.Fatalf("%d messages spooled, want the one that was cut off", len(names))
-	}
-	if it, err := sp.load(names[0]); err != nil || it.Attempts != 0 || it.NotBefore.After(time.Now()) {
-		t.Errorf("item = %+v, %v; want it untouched", it, err)
-	}
+		start := time.Now()
+		waitFor(t, async(func() { e.Shutdown(50 * time.Millisecond) }), "Shutdown never returned")
+		if took := time.Since(start); took >= opts.AttemptTimeout {
+			t.Errorf("Shutdown took %v, so it waited for the attempt's own timeout", took)
+		}
+		wantOutcomes(t, dir, "r_hung")
+		sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+		names, _ := sp.list()
+		if len(names) != 1 {
+			t.Fatalf("%d messages spooled, want the one that was cut off", len(names))
+		}
+		if it, err := sp.load(names[0]); err != nil || it.Attempts != 0 || it.NotBefore.After(time.Now()) {
+			t.Errorf("item = %+v, %v; want it untouched", it, err)
+		}
+	})
 }
 
 func TestNothingIsSentAfterShutdown(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(nil)
-	startHeldSend(t, e, fa, "r_first")
-	if err := e.Enqueue(note("r_waiting"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	done := async(func() { e.Shutdown(5 * time.Second) })
-	waitUntil(t, e, "the shutdown", func() bool { return e.closing })
-	if err := e.Enqueue(note("r_during"), "ch", false); err != nil {
-		t.Errorf("a message arriving during shutdown was refused: %v", err)
-	}
-	close(fa.release)
-	waitFor(t, done, "Shutdown never returned")
-	if err := e.Enqueue(note("r_after"), "ch", false); err != nil {
-		t.Errorf("a message arriving after the drain was refused: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(nil)
+		startHeldSend(t, e, fa, "r_first")
+		if err := e.Enqueue(note("r_waiting"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		done := async(func() { e.Shutdown(5 * time.Second) })
+		waitUntil(t, e, "the shutdown", func() bool { return e.closing })
+		if err := e.Enqueue(note("r_during"), "ch", false); err != nil {
+			t.Errorf("a message arriving during shutdown was refused: %v", err)
+		}
+		close(fa.release)
+		waitFor(t, done, "Shutdown never returned")
+		if err := e.Enqueue(note("r_after"), "ch", false); err != nil {
+			t.Errorf("a message arriving after the drain was refused: %v", err)
+		}
 
-	time.Sleep(100 * time.Millisecond) // drain pace is 1ms
-	if got := fa.sent(); len(got) != 1 {
-		t.Errorf("sent %v, want nothing after r_first", got)
-	}
-	if n := queued(t, dir, "ch"); n != 3 {
-		t.Errorf("%d messages spooled for the next start, want 3", n)
-	}
+		time.Sleep(100 * time.Millisecond) // drain pace is 1ms
+		if got := fa.sent(); len(got) != 1 {
+			t.Errorf("sent %v, want nothing after r_first", got)
+		}
+		if n := queued(t, dir, "ch"); n != 3 {
+			t.Errorf("%d messages spooled for the next start, want 3", n)
+		}
+	})
 }
 
 // The signal can arrive while a reload is still waiting on a disabled channel's
 // last send. That worker has left the running set by then.
 func TestShutdownWaitsForASendOnADisabledChannel(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(nil)
-	startHeldSend(t, e, fa, "r_1")
-	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
-	waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(nil)
+		startHeldSend(t, e, fa, "r_1")
+		reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
+		waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
 
-	done := async(func() { e.Shutdown(5 * time.Second) })
-	select {
-	case <-done:
-		t.Fatal("Shutdown returned while the disabled channel was still sending")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(fa.release)
-	waitFor(t, done, "Shutdown never returned")
-	waitFor(t, reload, "SetChannels never returned")
-	wantOutcomes(t, dir, "r_1", "ok")
+		done := async(func() { e.Shutdown(5 * time.Second) })
+		select {
+		case <-done:
+			t.Fatal("Shutdown returned while the disabled channel was still sending")
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(fa.release)
+		waitFor(t, done, "Shutdown never returned")
+		waitFor(t, reload, "SetChannels never returned")
+		wantOutcomes(t, dir, "r_1", "ok")
+	})
 }
 
 // The sweep of disabled channels would otherwise see the file of a send that is
 // still going out, find it past its TTL and report it dropped.
 func TestSweepLeavesASendThatIsFinishing(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(nil)
-	startHeldSend(t, e, fa, "r_1")
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(nil)
+		startHeldSend(t, e, fa, "r_1")
 
-	// Age the message past its TTL while it is being sent.
-	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
-	names, err := sp.list()
-	if err != nil || len(names) != 1 {
-		t.Fatalf("spool holds %v (%v), want one message", names, err)
-	}
-	it, err := sp.load(names[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	it.EnqueuedAt = it.EnqueuedAt.Add(-2 * time.Hour)
-	if err := sp.rewrite(names[0], it); err != nil {
-		t.Fatal(err)
-	}
+		// Age the message past its TTL while it is being sent.
+		sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+		names, err := sp.list()
+		if err != nil || len(names) != 1 {
+			t.Fatalf("spool holds %v (%v), want one message", names, err)
+		}
+		it, err := sp.load(names[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		it.EnqueuedAt = it.EnqueuedAt.Add(-2 * time.Hour)
+		if err := sp.rewrite(names[0], it); err != nil {
+			t.Fatal(err)
+		}
 
-	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
-	waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
-	e.reapDisabled()
-	close(fa.release)
-	waitFor(t, reload, "SetChannels never returned")
-	wantOutcomes(t, dir, "r_1", "ok")
+		reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
+		waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
+		e.reapDisabled()
+		close(fa.release)
+		waitFor(t, reload, "SetChannels never returned")
+		wantOutcomes(t, dir, "r_1", "ok")
+	})
 }
 
 // Shutdown can land while the engine is clearing out a spool on its own account,
@@ -1295,41 +1342,49 @@ func TestShutdownNeverLosesAMessageBeingCleared(t *testing.T) {
 		"sweep under way":           {2 * time.Hour, false, func(e *Engine) { e.reapDisabled() }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			log := testLogger(t, dir)
-			e, _ := newTestEngineWith(t, testOpts(filepath.Join(dir, "spool")), log)
-			fa := newHeldAdapter(nil)
-			if tc.held {
-				startHeldSend(t, e, fa, "r_held")
-			}
-			for i := range n {
-				spoolItem(t, dir, "ch", fmt.Sprintf("r_%02d", i), tc.age)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				log := testLogger(t, dir)
+				e, _ := newTestEngineWith(t, testOpts(filepath.Join(dir, "spool")), log)
+				fa := newHeldAdapter(nil)
+				if tc.held {
+					startHeldSend(t, e, fa, "r_held")
+				}
+				for i := range n {
+					spoolItem(t, dir, "ch", fmt.Sprintf("r_%02d", i), tc.age)
+				}
 
-			clearing := async(func() { tc.run(e) })
-			if tc.held {
-				waitUntil(t, e, "the removal", func() bool { return e.retiring["ch"] != nil })
-				close(fa.release)
-			} else {
-				for deadline := time.Now().Add(5 * time.Second); len(readLog(t, dir)) == 0; {
-					if time.Now().After(deadline) {
-						t.Fatal("nothing was ever cleared")
+				clearing := async(func() { tc.run(e) })
+				if tc.held {
+					waitUntil(t, e, "the removal", func() bool { return e.retiring["ch"] != nil })
+					close(fa.release)
+				} else {
+					// Without a sleep: simulated time would let the clearing finish first.
+					for over := false; len(readLog(t, dir)) == 0; {
+						if over {
+							t.Fatal("nothing was ever cleared")
+						}
+						select {
+						case <-clearing:
+							over = true
+						default:
+						}
 					}
 				}
-			}
-			e.Shutdown(5 * time.Second)
-			log.Close()
-			waitFor(t, clearing, "the clearing never finished")
+				e.Shutdown(5 * time.Second)
+				log.Close()
+				waitFor(t, clearing, "the clearing never finished")
 
-			logged := 0
-			for _, r := range readLog(t, dir) {
-				if r.RequestID != "r_held" {
-					logged++
+				logged := 0
+				for _, r := range readLog(t, dir) {
+					if r.RequestID != "r_held" {
+						logged++
+					}
 				}
-			}
-			if left := queued(t, dir, "ch"); left+logged != n {
-				t.Errorf("%d messages on disk and %d in the log, of %d: the rest left no trace", left, logged, n)
-			}
+				if left := queued(t, dir, "ch"); left+logged != n {
+					t.Errorf("%d messages on disk and %d in the log, of %d: the rest left no trace", left, logged, n)
+				}
+			})
 		})
 	}
 }
@@ -1399,50 +1454,54 @@ func TestPurgeSparesAChannelThatIsBack(t *testing.T) {
 
 // Config reloads go on while the hub drains, for the sake of revoked keys.
 func TestReloadDuringShutdownOnlyAffectsWhereAlertsQueue(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	held, added := newHeldAdapter(nil), &fakeAdapter{}
-	startHeldSend(t, e, held, "r_sending")
-	spoolItem(t, dir, "ch", "r_waiting", time.Minute)
-	stopped := async(func() { e.Shutdown(5 * time.Second) })
-	waitUntil(t, e, "the shutdown", func() bool { return e.closing })
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		held, added := newHeldAdapter(nil), &fakeAdapter{}
+		startHeldSend(t, e, held, "r_sending")
+		spoolItem(t, dir, "ch", "r_waiting", time.Minute)
+		stopped := async(func() { e.Shutdown(5 * time.Second) })
+		waitUntil(t, e, "the shutdown", func() bool { return e.closing })
 
-	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "new", Enabled: true, Adapter: added}}) })
-	waitFor(t, reload, "the reload waited for the drain")
-	if err := e.Enqueue(note("r_new"), "new", false); err != nil {
-		t.Errorf("an alert for a channel added while stopping was refused: %v", err)
-	}
-	close(held.release)
-	waitFor(t, stopped, "Shutdown never returned")
-	time.Sleep(50 * time.Millisecond)
+		reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "new", Enabled: true, Adapter: added}}) })
+		waitFor(t, reload, "the reload waited for the drain")
+		if err := e.Enqueue(note("r_new"), "new", false); err != nil {
+			t.Errorf("an alert for a channel added while stopping was refused: %v", err)
+		}
+		close(held.release)
+		waitFor(t, stopped, "Shutdown never returned")
+		time.Sleep(50 * time.Millisecond)
 
-	wantOutcomes(t, dir, "r_sending", "ok")
-	wantOutcomes(t, dir, "r_waiting")
-	wantOutcomes(t, dir, "r_new")
-	if a, b := queued(t, dir, "ch"), queued(t, dir, "new"); a != 1 || b != 1 {
-		t.Errorf("%d and %d messages left for the next start, want 1 and 1", a, b)
-	}
+		wantOutcomes(t, dir, "r_sending", "ok")
+		wantOutcomes(t, dir, "r_waiting")
+		wantOutcomes(t, dir, "r_new")
+		if a, b := queued(t, dir, "ch"), queued(t, dir, "new"); a != 1 || b != 1 {
+			t.Errorf("%d and %d messages left for the next start, want 1 and 1", a, b)
+		}
+	})
 }
 
 // Such a worker is nobody's to wait for, so it must not touch the spool at all.
 func TestWorkerStartedAfterShutdownClaimsNothing(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	e.Shutdown(time.Second)
-	sp := spoolItem(t, dir, "ch", "r_old", 2*time.Hour)
-	if err := os.WriteFile(filepath.Join(sp.dir, "1-00000000000000000001-r_rotten.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if n := queued(t, dir, "ch"); n != 3 || len(readLog(t, dir)) != 0 {
-		t.Errorf("%d messages queued, log %+v; want 3 and nothing", n, readLog(t, dir))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		e.Shutdown(time.Second)
+		sp := spoolItem(t, dir, "ch", "r_old", 2*time.Hour)
+		if err := os.WriteFile(filepath.Join(sp.dir, "1-00000000000000000001-r_rotten.json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if n := queued(t, dir, "ch"); n != 3 || len(readLog(t, dir)) != 0 {
+			t.Errorf("%d messages queued, log %+v; want 3 and nothing", n, readLog(t, dir))
+		}
+	})
 }
 
 // A request can still be holding the worker of a channel that has since been
@@ -1464,48 +1523,52 @@ func TestStoppedWorkerDoesNotEvict(t *testing.T) {
 		"successor retries":  {adapter.Retryable("gateway 503"), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			e := newEngine(t, dir, 1)
-			fa := newHeldAdapter(tc.verdict)
-			if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
-				t.Fatal(err)
-			}
-			stale := e.workers["ch"]
-			if err := e.SetChannels([]ChannelRuntime{{ID: "ch"}}); err != nil {
-				t.Fatal(err)
-			}
-			startHeldSend(t, e, fa, "r_sending")
-			if err := stale.enqueue(note("r_race"), false); err != nil {
-				t.Fatal(err)
-			}
-			close(fa.release)
-			for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_race") == ""; time.Sleep(5 * time.Millisecond) {
-				if time.Now().After(deadline) {
-					t.Fatal("the racing message was never delivered")
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				e := newEngine(t, dir, 1)
+				fa := newHeldAdapter(tc.verdict)
+				if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
+					t.Fatal(err)
 				}
-			}
-			wantOutcomes(t, dir, "r_sending", tc.outcomes...)
-			wantOutcomes(t, dir, "r_race", "ok")
+				stale := e.workers["ch"]
+				if err := e.SetChannels([]ChannelRuntime{{ID: "ch"}}); err != nil {
+					t.Fatal(err)
+				}
+				startHeldSend(t, e, fa, "r_sending")
+				if err := stale.enqueue(note("r_race"), false); err != nil {
+					t.Fatal(err)
+				}
+				close(fa.release)
+				for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_race") == ""; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the racing message was never delivered")
+					}
+				}
+				wantOutcomes(t, dir, "r_sending", tc.outcomes...)
+				wantOutcomes(t, dir, "r_race", "ok")
+			})
 		})
 	}
 
 	// The delivery log closes soon after Shutdown, so an eviction could go
 	// unrecorded.
 	t.Run("after shutdown", func(t *testing.T) {
-		dir := t.TempDir()
-		e := newEngine(t, dir, 1)
-		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
-			t.Fatal(err)
-		}
-		e.Shutdown(time.Second)
-		for _, id := range []string{"r_1", "r_2"} {
-			if err := e.Enqueue(note(id), "ch", false); err != nil {
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			e := newEngine(t, dir, 1)
+			if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
 				t.Fatal(err)
 			}
-		}
-		if n := queued(t, dir, "ch"); n != 2 || len(readLog(t, dir)) != 0 {
-			t.Errorf("%d messages queued, log %+v; want 2 and nothing", n, readLog(t, dir))
-		}
+			e.Shutdown(time.Second)
+			for _, id := range []string{"r_1", "r_2"} {
+				if err := e.Enqueue(note(id), "ch", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := queued(t, dir, "ch"); n != 2 || len(readLog(t, dir)) != 0 {
+				t.Errorf("%d messages queued, log %+v; want 2 and nothing", n, readLog(t, dir))
+			}
+		})
 	})
 }
 
@@ -1534,21 +1597,23 @@ func TestStoppedWorkerStartsNoAttempt(t *testing.T) {
 // Whoever took the file has settled the message, or is an operator who wanted it
 // gone. Writing its new not-before would queue it all over again.
 func TestRetryDoesNotBringBackAMessageThatIsGone(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(adapter.Retryable("gateway 503"))
-	startHeldSend(t, e, fa, "r_1")
-	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
-	names, err := sp.list()
-	if err != nil || len(names) != 1 {
-		t.Fatalf("spool holds %v (%v), want one message", names, err)
-	}
-	if _, err := sp.claim(names[0]); err != nil {
-		t.Fatal(err)
-	}
-	close(fa.release)
-	e.Shutdown(5 * time.Second)
-	if n := queued(t, dir, "ch"); n != 0 {
-		t.Error("the message is queued again")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(adapter.Retryable("gateway 503"))
+		startHeldSend(t, e, fa, "r_1")
+		sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+		names, err := sp.list()
+		if err != nil || len(names) != 1 {
+			t.Fatalf("spool holds %v (%v), want one message", names, err)
+		}
+		if _, err := sp.claim(names[0]); err != nil {
+			t.Fatal(err)
+		}
+		close(fa.release)
+		e.Shutdown(5 * time.Second)
+		if n := queued(t, dir, "ch"); n != 0 {
+			t.Error("the message is queued again")
+		}
+	})
 }

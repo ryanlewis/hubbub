@@ -331,26 +331,28 @@ func TestRateLimitedMessageWithoutParkedUntil(t *testing.T) {
 }
 
 func TestParkIsPerChannel(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	parked := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
-	if err := e.SetChannels([]ChannelRuntime{
-		{ID: "ch", Enabled: true, Adapter: parked},
-		{ID: "other", Enabled: true, Adapter: &fakeAdapter{}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, parked.started, "the send never started")
-	close(parked.release)
-	if err := e.Enqueue(note("r_2"), "other", false); err != nil {
-		t.Fatal(err)
-	}
-	if o := waitOutcome(t, dir, "r_2"); o != "ok" {
-		t.Errorf("r_2 settled as %q", o)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		parked := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
+		if err := e.SetChannels([]ChannelRuntime{
+			{ID: "ch", Enabled: true, Adapter: parked},
+			{ID: "other", Enabled: true, Adapter: &fakeAdapter{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, parked.started, "the send never started")
+		close(parked.release)
+		if err := e.Enqueue(note("r_2"), "other", false); err != nil {
+			t.Fatal(err)
+		}
+		if o := waitOutcome(t, dir, "r_2"); o != "ok" {
+			t.Errorf("r_2 settled as %q", o)
+		}
+	})
 }
 
 // One message the server never takes must not cost the backlog a park between every
@@ -580,24 +582,26 @@ func TestFixedChannelSendsAtOnce(t *testing.T) {
 }
 
 func TestDisablingDoesNotEndAPark(t *testing.T) {
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
-	fa := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
-	ch := ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}}
-	set(t, e, ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{9}})
-	set(t, e, ch) // the park is about these
-	if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, fa.started, "the send never started")
-	close(fa.release)
-	set(t, e, ChannelRuntime{ID: "ch"})
-	set(t, e, ch)
-	waitUntil(t, e, "the park was not taken up again", func() bool {
-		w := e.workers["ch"]
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return w.park.left(time.Now()) > 9*time.Minute
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		fa := newHeldAdapter(adapter.RateLimited(time.Now().Add(10*time.Minute), "429"))
+		ch := ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{1}}
+		set(t, e, ChannelRuntime{ID: "ch", Enabled: true, Adapter: fa, Settings: [32]byte{9}})
+		set(t, e, ch) // the park is about these
+		if err := e.Enqueue(note("r_1"), "ch", false); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, fa.started, "the send never started")
+		close(fa.release)
+		set(t, e, ChannelRuntime{ID: "ch"})
+		set(t, e, ch)
+		waitUntil(t, e, "the park was not taken up again", func() bool {
+			w := e.workers["ch"]
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.park.left(time.Now()) > 9*time.Minute
+		})
 	})
 }
 

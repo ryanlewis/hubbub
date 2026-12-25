@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
@@ -111,29 +112,33 @@ func wantHeldFor(t *testing.T, w *worker, d time.Duration) {
 
 func TestClockSetBackDoesNotHoldAnUntriedAlert(t *testing.T) {
 	t.Run("in a running hub", func(t *testing.T) {
-		dir := t.TempDir()
-		e, _ := newTestEngine(t, dir)
-		fa := newHeldAdapter(nil)
-		startHeldSend(t, e, fa, "r_1")
-		if err := e.Enqueue(note("r_2"), "ch", false); err != nil {
-			t.Fatal(err)
-		}
-		stepBack(t, e.workers["ch"].sp, "r_2", time.Hour)
-		close(fa.release)
-		if o := waitOutcome(t, dir, "r_2"); o != "ok" {
-			t.Errorf("settled as %q", o)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			e, _ := newTestEngine(t, dir)
+			fa := newHeldAdapter(nil)
+			startHeldSend(t, e, fa, "r_1")
+			if err := e.Enqueue(note("r_2"), "ch", false); err != nil {
+				t.Fatal(err)
+			}
+			stepBack(t, e.workers["ch"].sp, "r_2", time.Hour)
+			close(fa.release)
+			if o := waitOutcome(t, dir, "r_2"); o != "ok" {
+				t.Errorf("settled as %q", o)
+			}
+		})
 	})
 	t.Run("after a restart", func(t *testing.T) {
-		dir := t.TempDir()
-		stepBack(t, spoolItem(t, dir, "ch", "r_1", 0), "r_1", time.Hour)
-		e, _ := newTestEngine(t, dir)
-		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
-			t.Fatal(err)
-		}
-		if o := waitOutcome(t, dir, "r_1"); o != "ok" {
-			t.Errorf("settled as %q", o)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			stepBack(t, spoolItem(t, dir, "ch", "r_1", 0), "r_1", time.Hour)
+			e, _ := newTestEngine(t, dir)
+			if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+				t.Fatal(err)
+			}
+			if o := waitOutcome(t, dir, "r_1"); o != "ok" {
+				t.Errorf("settled as %q", o)
+			}
+		})
 	})
 }
 
