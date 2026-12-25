@@ -1,6 +1,7 @@
 package adminauth
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // fakeTailscaled serves a LocalAPI whois on a Unix socket, answering from a
@@ -97,6 +99,30 @@ func TestTailscaleFailsClosedWithoutTheDaemon(t *testing.T) {
 	p := newTailscale(filepath.Join(t.TempDir(), "absent.sock"))
 	if id, ok := p.Identify(tsRequest("100.65.0.1:51000")); ok {
 		t.Fatalf("identified %+v with no tailscaled to ask", id)
+	}
+}
+
+// A caller that needs an answer sooner than whoisTimeout says so in the request.
+func TestTailscaleLooksUpNoLongerThanTheRequestAllows(t *testing.T) {
+	hung := make(chan struct{})
+	p := newTailscale(fakeTailscaledNamed(t, map[string]string{"100.64.0.7:4000": `{"Node":{},"UserProfile":{"ID":42,"LoginName":"ops@github"}}`}, func() string {
+		<-hung
+		return ""
+	}))
+	t.Cleanup(func() { close(hung) })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	r := tsRequest("100.64.0.7:4000").WithContext(ctx)
+	r.Host = "hub"
+	start := time.Now()
+	if p.RefuseHost(r) == "" {
+		t.Error("accepted a name that nobody vouched for")
+	}
+	if _, ok := p.Identify(r); ok {
+		t.Error("identified a request that has run out of time")
+	}
+	if took := time.Since(start); took > whoisTimeout/2 {
+		t.Errorf("took %v", took)
 	}
 }
 
