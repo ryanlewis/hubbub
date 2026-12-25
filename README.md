@@ -353,7 +353,7 @@ adapters:
 | `0` | Delivered, whatever the script wrote or left running |
 | `75` | `EX_TEMPFAIL` from `sysexits.h` — retry with backoff, until the TTL |
 | anything else | Permanent failure; never retried |
-| did not start | Retry with backoff if the cause can pass: a script that is just being saved, or a host out of file descriptors. Permanent if the command itself is wrong: the script or its interpreter is missing, has no permission or is not a program, or the path is invalid or leads back to itself |
+| did not start | Retry with backoff if the cause can pass: a script that is open for writing, or a host out of file descriptors. Permanent if the command itself is wrong: the script or its interpreter is missing, has no permission or is not a program, or the path is invalid or leads back to itself |
 
 A script killed by a signal (the OOM killer, say) is treated as retryable: that
 is a statement about the host, not about the message. There is no rate-limited
@@ -381,6 +381,10 @@ turning a config mistake into a per-message failure hours later. The path is
 **not** checked at load — a missing script fails that one message permanently
 rather than failing the whole file and having validate-before-swap discard an
 unrelated edit.
+
+To change a script while hubbub runs, write the new one under another name and
+`mv` it over the old one. If you save it in place, the shell can read it while it
+is still empty. It then does nothing and exits `0`, which counts as delivered.
 
 Scripts run as the service user under the unit's hardening, and must **treat
 stdin as data** — no `eval`. A leaked API key yields attacker-controlled text,

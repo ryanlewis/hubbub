@@ -220,8 +220,9 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 }
 
 // wasCutOff reports whether a script that did not exit 0 ended because its time was
-// up, and not by itself. As a rule a killed process has no exit code, -1 here. Where a kill leaves
-// one like any other, only a kill that was sent tells the two apart.
+// up, and not by itself. As a rule a killed process has no exit code, -1 here.
+// Where a kill leaves one like any other, only a kill that was sent tells the two
+// apart.
 func wasCutOff(code int, ctxDone, killed, killHasCode bool) bool {
 	if killHasCode {
 		return killed
