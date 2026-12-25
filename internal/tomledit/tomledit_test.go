@@ -354,6 +354,16 @@ func TestQuotedIDIsNotASubTable(t *testing.T) {
 	}
 }
 
+func TestATableDefinedTwiceIsRefused(t *testing.T) {
+	src := []byte("[x]\na = 1\n\n[y]\nb = 2\n\n[\"x\"]\nc = 3\n")
+	if got, err := Block(src, "x"); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("%q, %v", got, err)
+	}
+	if got, err := Block(src, "y"); err != nil || string(got) != "[y]\nb = 2\n" {
+		t.Errorf("the table between: %q, %v", got, err)
+	}
+}
+
 // Every header the parser reads has to end the block above it, or an edit there
 // takes in the next table's settings.
 func TestEveryHeaderEndsTheBlockAbove(t *testing.T) {

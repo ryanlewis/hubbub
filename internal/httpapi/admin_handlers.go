@@ -608,9 +608,9 @@ func chooseKey(c *config.Caller, prefix, position string) (int, error) {
 	return first, nil
 }
 
-// garbled reports that a prefix came back changed only in its control
-// characters. A form turns every line break into CRLF, and a page cannot hold a
-// NUL at all.
+// garbled reports that a prefix with control characters in it came back changed
+// in those alone. A form turns every line break into CRLF, and a page cannot hold
+// a NUL at all.
 func garbled(prefix, back string) bool {
 	plain := func(s string) string {
 		return strings.Map(func(r rune) rune {
@@ -620,7 +620,7 @@ func garbled(prefix, back string) bool {
 			return r
 		}, s)
 	}
-	return prefix != back && plain(prefix) == plain(back)
+	return strings.ContainsFunc(prefix, unicode.IsControl) && prefix != back && plain(prefix) == plain(back)
 }
 
 func (s *Server) handleCallerDelete(w http.ResponseWriter, r *http.Request) {

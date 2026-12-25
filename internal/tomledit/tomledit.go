@@ -295,6 +295,9 @@ func Span(src []byte, id string) (start, end int, err error) {
 	for i, l := range lines {
 		switch {
 		case l.kind != kindHeader || l.path[0] != id:
+		case l.simple() && h >= 0:
+			// The parser refuses the file, but its text is still shown.
+			return 0, 0, fmt.Errorf("%w: %q is defined twice; edit the file by hand", ErrUnsupported, id)
 		case l.simple():
 			h = i
 		case len(l.path) == 1:

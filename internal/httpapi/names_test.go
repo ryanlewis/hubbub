@@ -217,6 +217,33 @@ func TestNoConfirmationForAnEditTheLoaderRefuses(t *testing.T) {
 	}
 }
 
+// The hub does not load such a file, but the page still lists what is in it. What
+// to mask in a channel is decided from all of its settings, so one that is split
+// over two blocks is not shown.
+func TestTwoTablesOfOneNameAreNotShown(t *testing.T) {
+	const token = "one-t0ken-value"
+	for _, again := range []string{"[home]", "[\"home\"]"} {
+		s, _, chansPath := adminServer(t)
+		writeFile(t, chansPath, "[home]\ntype = \"smtp\"\npassword = \""+token+"\"\n"+again+"\ntype = \"smtp\"\nusername = \""+token+"\"\n")
+		if page := adminGet(t, s, "/admin?edit=home", adminEmail).Body.String(); strings.Contains(page, token) || !strings.Contains(page, `id="ch-home"`) {
+			t.Errorf("%s: the page shows the token, or not the channel", again)
+		}
+	}
+}
+
+// A page from before the cut moved holds half a character. Loading it again is
+// all that takes, so it must not send anyone to the file.
+func TestAPrefixCutInsideACharacterAsksForAReload(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	const key = "nh_abcdef\u00e90123456789"
+	writeFile(t, keysPath, "[dev]\nkey = [\""+key+"\", \"nh_other_key_0123456789\"]\nchannels = []\n")
+	k, _ := etags(t, s)
+	rec := adminPost(t, s, "/admin/callers/dev/revoke", adminEmail, url.Values{"etag": {k}, "prefix": {sentBack(key[:keyPrefixLen] + "…")}, "position": {"1"}})
+	if b := banner(rec); rec.Code != http.StatusBadRequest || !strings.Contains(b, "reload") || strings.Contains(b, "by hand") {
+		t.Errorf("%d %q", rec.Code, b)
+	}
+}
+
 // sentBack is a form value after a browser has parsed and submitted it.
 func sentBack(v string) string {
 	v = strings.ToValidUTF8(v, "\uFFFD")
