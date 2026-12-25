@@ -25,6 +25,7 @@ var fuzzSeeds = [][]string{
 	{"a = ", "[", "'''", "x", "'''", "'", ",", "'''", "\n", "]", "\n", "enabled = ", "x", "\n", "'''", "]", "\n"},
 	{"a = ", `"""`, `\`, `"`, `\`, "\n", "#", `"""`, "#", `"""`, "\n", "enabled = ", "1"},
 	{"nan", ".", "a = ", "nan", "\n", "nan", "=", "nan", "\n"},
+	{"[[", "'", "'", "]]", "\n", "a = ", "[[", "'", "'", "]]", "\n"},
 }
 
 // addSeeds and fuzzFile turn between tokens and the bytes the fuzzer works on.
@@ -69,7 +70,7 @@ func FuzzTokensAgreeWithParser(f *testing.F) {
 		for _, tok := range tokens {
 			mark := "#"
 			if !tok.Comment {
-				mark = fmt.Sprintf("%q", strings.Join(tok.Path, "/"))
+				mark = fmt.Sprintf("%q", "/"+strings.Join(tok.Path, "/"))
 			}
 			out = append(append(out, src[last:tok.Start]...), mark...)
 			last = tok.End
@@ -90,7 +91,7 @@ func markAll(path string, v any) any {
 	case map[string]any:
 		out := map[string]any{}
 		for k, e := range v {
-			out[k] = markAll(strings.TrimPrefix(path+"/"+k, "/"), e)
+			out[k] = markAll(path+"/"+k, e)
 		}
 		return out
 	case []any:
