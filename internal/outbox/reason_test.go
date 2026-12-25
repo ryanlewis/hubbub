@@ -83,10 +83,10 @@ func TestAChannelWithoutAWorkerSaysNotQueued(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "spool", "ch"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err == nil {
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}, {ID: "paused", Adapter: fa}}); err == nil {
 		t.Fatal("a spool was made where a file is")
 	}
-	for name, id := range map[string]string{"spool cannot be made": "ch", "unknown channel": "other"} {
+	for name, id := range map[string]string{"spool cannot be made": "ch", "unknown channel": "other", "disabled": "paused"} {
 		err := e.Enqueue(note("r_1"), id, false)
 		if err == nil || !strings.HasPrefix(err.Error(), "not queued, and not sent: ") {
 			t.Errorf("%s: %v, want it to start with \"not queued, and not sent: \"", name, err)
