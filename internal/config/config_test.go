@@ -273,6 +273,7 @@ func TestReloadRetriedAfterTransientFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.pollOnce()
+	store.pollOnce()
 	if _, ok := store.Keyring().Lookup("nh_bbbbbbbbbbbbbbbb"); !ok {
 		t.Error("the reload was never retried: the edit is permanently swallowed")
 	}
@@ -308,6 +309,7 @@ func TestStoreReloadsWhenTheTimestampDoesNotMove(t *testing.T) {
 	}
 
 	store.pollOnce()
+	store.pollOnce()
 	if _, ok := store.Keyring().Lookup("nh_ccccccccccccccccc"); !ok {
 		t.Error("the new key never loaded: a change with an unmoved mtime was missed")
 	}
@@ -340,12 +342,14 @@ func TestStoreValidateBeforeSwap(t *testing.T) {
 	// Break the keys file: a half-written hand-edit must NOT blank creds.
 	write(t, keys, "[a]\nkey = \"nh_aaaaaaaa") // truncated mid-string
 	store.pollOnce()
+	store.pollOnce()
 	if _, ok := store.Keyring().Lookup("nh_aaaaaaaaaaaaaaaa"); !ok {
 		t.Error("broken keys file must keep the previous keyring")
 	}
 
 	// Fix it with a new caller: swap should now happen.
 	write(t, keys, "[b]\nkey = \"nh_bbbbbbbbbbbbbbbb\"\nchannels = []\n")
+	store.pollOnce()
 	store.pollOnce()
 	if _, ok := store.Keyring().Lookup("nh_bbbbbbbbbbbbbbbb"); !ok {
 		t.Error("valid keys file must swap in")

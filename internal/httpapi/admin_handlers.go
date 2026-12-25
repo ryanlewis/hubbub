@@ -53,6 +53,10 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 		s.fail(w, r, confedit.ErrConflict)
 		return true
 	}
+	if err := s.refuseBlank(f, src); err != nil {
+		s.fail(w, r, err)
+		return true
+	}
 	out, err := edit(src)
 	if err != nil {
 		s.fail(w, r, err)
@@ -74,6 +78,31 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, f *confedit.Fil
 	cv.Fields["etag"] = etag
 	s.renderAdmin(w, r, &adminView{Confirm: &cv}, http.StatusOK)
 	return true
+}
+
+// apply is confedit's Apply, less the one edit its validation cannot object to.
+func (s *Server) apply(f *confedit.File, etag string, edit confedit.Edit) ([]byte, error) {
+	return f.Apply(etag, func(src []byte) ([]byte, error) {
+		if err := s.refuseBlank(f, src); err != nil {
+			return nil, err
+		}
+		return edit(src)
+	})
+}
+
+// refuseBlank returns an error when src is a file that was emptied while the hub
+// goes on using what it held. An edit would load as the whole of the file: the
+// other callers refused, the other channels' backlogs dropped.
+func (s *Server) refuseBlank(f *confedit.File, src []byte) error {
+	refuses := s.Store.RefusesChannels
+	if f == s.Admin.Keys {
+		refuses = s.Store.RefusesKeys
+	}
+	if !refuses(src) {
+		return nil
+	}
+	return fmt.Errorf("%s is blank on disk. The hub is still using what it held before, "+
+		"and will until the file is restored or the hub restarts. Restore it over SSH before editing it here", filepath.Base(f.Path))
 }
 
 // --- channels ---------------------------------------------------------------
@@ -135,7 +164,7 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	etag := r.FormValue("etag")
-	_, err := s.Admin.Channels.Apply(etag, func(src []byte) ([]byte, error) {
+	saved, err := s.apply(s.Admin.Channels, etag, func(src []byte) ([]byte, error) {
 		if slices.Contains(tomledit.IDs(src), id) {
 			return nil, fmt.Errorf("a channel called %q already exists", id)
 		}
@@ -150,7 +179,7 @@ func (s *Server) handleChannelCreate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "channel_create", id)
+	s.audit(r, "channel_create", id, s.Store.ReloadChannelsNow, saved)
 	s.ok(w, r, fmt.Sprintf("Created %q, disabled. Fill in its settings, then enable it.", id))
 }
 
@@ -159,7 +188,7 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 	enable := r.FormValue("enable") == "1"
 	etag := r.FormValue("etag")
 
-	_, err := s.Admin.Channels.Apply(etag, func(src []byte) ([]byte, error) {
+	saved, err := s.apply(s.Admin.Channels, etag, func(src []byte) ([]byte, error) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
@@ -177,7 +206,7 @@ func (s *Server) handleChannelToggle(w http.ResponseWriter, r *http.Request) {
 	if enable {
 		action, word = "channel_enable", "Enabled"
 	}
-	s.audit(r, action, id)
+	s.audit(r, action, id, s.Store.ReloadChannelsNow, saved)
 	// Disabling is a pause, not a purge: the spool survives so anything queued
 	// goes out when the channel comes back.
 	note := fmt.Sprintf("%s %q.", word, id)
@@ -235,11 +264,12 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	if _, err := s.Admin.Channels.Apply(etag, edit); err != nil {
+	saved, err := s.apply(s.Admin.Channels, etag, edit)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "channel_settings", id)
+	s.audit(r, "channel_settings", id, s.Store.ReloadChannelsNow, saved)
 	s.ok(w, r, fmt.Sprintf("Saved settings for %q.", id))
 }
 
@@ -255,10 +285,15 @@ func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Removing a channel from config is materially different from disabling
-	// it: the engine settles the backlog and removes the spool directory.
-	// Name that, and name anyone still permitted to send to it.
+	// it: the engine settles the backlog and removes the spool directory, except
+	// that it never does so for the last one. Name that, and name anyone still
+	// permitted to send to it.
 	title := fmt.Sprintf("Delete channel %q?", id)
 	warn := " Its spool will be settled and removed — anything still queued for it is gone."
+	if s.onlyChannel(id) {
+		warn = fmt.Sprintf(" It is the only channel, so its spool is kept: anything still queued goes to a new channel "+
+			"called %q if you add one, and is dropped when any other channel is added or it expires.", id)
+	}
 	if holders := s.callersGranting(id); len(holders) > 0 {
 		warn += fmt.Sprintf(" Still granted to: %s.", strings.Join(holders, ", "))
 	}
@@ -269,12 +304,25 @@ func (s *Server) handleChannelDelete(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	if _, err := s.Admin.Channels.Apply(etag, edit); err != nil {
+	saved, err := s.apply(s.Admin.Channels, etag, edit)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "channel_delete", id)
+	s.audit(r, "channel_delete", id, s.Store.ReloadChannelsNow, saved)
 	s.ok(w, r, fmt.Sprintf("Deleted %q.", id))
+}
+
+// onlyChannel reports whether id is all that channels.toml declares, disabled
+// channels included.
+func (s *Server) onlyChannel(id string) bool {
+	src, _, err := s.Admin.Channels.Read()
+	if err != nil {
+		return false
+	}
+	types, err := config.DeclaredTypes(src, s.Admin.Channels.Path)
+	_, declared := types[id]
+	return err == nil && declared && len(types) == 1
 }
 
 // callersGranting lists callers still permitted to send to a channel.
@@ -339,7 +387,7 @@ func (s *Server) handleCallerCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := newKey()
-	_, err := s.Admin.Keys.Apply(etag, func(src []byte) ([]byte, error) {
+	saved, err := s.apply(s.Admin.Keys, etag, func(src []byte) ([]byte, error) {
 		if slices.Contains(tomledit.IDs(src), id) {
 			return nil, fmt.Errorf("a caller called %q already exists", id)
 		}
@@ -353,7 +401,7 @@ func (s *Server) handleCallerCreate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "caller_create", id)
+	s.audit(r, "caller_create", id, s.Store.ReloadKeysNow, saved)
 	s.renderAdmin(w, r, &adminView{
 		Notice: fmt.Sprintf("Created caller %q with no channel grants yet.", id),
 		NewKey: &newKeyView{CallerID: id, Key: key},
@@ -380,7 +428,7 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 	}
 	slices.Sort(granted)
 
-	_, err := s.Admin.Keys.Apply(etag, func(src []byte) ([]byte, error) {
+	saved, err := s.apply(s.Admin.Keys, etag, func(src []byte) ([]byte, error) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
@@ -394,7 +442,7 @@ func (s *Server) handleCallerGrants(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "caller_grants", id)
+	s.audit(r, "caller_grants", id, s.Store.ReloadKeysNow, saved)
 	list := "nothing"
 	if len(granted) > 0 {
 		list = strings.Join(granted, ", ")
@@ -410,7 +458,7 @@ func (s *Server) handleCallerRotate(w http.ResponseWriter, r *http.Request) {
 	etag := r.FormValue("etag")
 
 	key := newKey()
-	_, err := s.Admin.Keys.Apply(etag, func(src []byte) ([]byte, error) {
+	saved, err := s.apply(s.Admin.Keys, etag, func(src []byte) ([]byte, error) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
@@ -432,7 +480,7 @@ func (s *Server) handleCallerRotate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "caller_rotate", id)
+	s.audit(r, "caller_rotate", id, s.Store.ReloadKeysNow, saved)
 	s.renderAdmin(w, r, &adminView{
 		Notice: fmt.Sprintf("Added a second key for %q. Both work now — move the caller over, then revoke the old one.", id),
 		NewKey: &newKeyView{CallerID: id, Key: key},
@@ -489,11 +537,12 @@ func (s *Server) handleCallerRevoke(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	if _, err := s.Admin.Keys.Apply(etag, edit); err != nil {
+	saved, err := s.apply(s.Admin.Keys, etag, edit)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "caller_revoke", id)
+	s.audit(r, "caller_revoke", id, s.Store.ReloadKeysNow, saved)
 	s.ok(w, r, fmt.Sprintf("Revoked key %s from %q.", prefix, id))
 }
 
@@ -515,11 +564,12 @@ func (s *Server) handleCallerDelete(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	if _, err := s.Admin.Keys.Apply(etag, edit); err != nil {
+	saved, err := s.apply(s.Admin.Keys, etag, edit)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.audit(r, "caller_delete", id)
+	s.audit(r, "caller_delete", id, s.Store.ReloadKeysNow, saved)
 	s.ok(w, r, fmt.Sprintf("Deleted caller %q.", id))
 }
 

@@ -735,7 +735,7 @@ func TestDisabledKeepsSpoolButRemovedIsPurged(t *testing.T) {
 		t.Fatal("disabling a channel must not purge its spool — that's a pause, not a purge")
 	}
 
-	if err := e.SetChannels(nil); err != nil {
+	if err := e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(chDir); !os.IsNotExist(err) {
@@ -899,5 +899,119 @@ func TestSetChannelsStopsWorkerImmediately(t *testing.T) {
 	}
 	if err := e.Enqueue(note("r_x"), "ch", false); !errors.Is(err, ErrNoWorker) {
 		t.Errorf("enqueue after removal = %v, want ErrNoWorker", err)
+	}
+}
+
+func outcomeOf(t *testing.T, dir, reqID string) string {
+	t.Helper()
+	for _, r := range readLog(t, dir) {
+		if r.Kind == "terminal" && r.RequestID == reqID {
+			return r.Outcome
+		}
+	}
+	return ""
+}
+
+func spoolItem(t *testing.T, dir, channel, reqID string, age time.Duration) *spool {
+	t.Helper()
+	sp, err := newSpool(filepath.Join(dir, "spool", channel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-age)
+	if err := sp.put(&Item{Notification: note(reqID), Channel: channel, EnqueuedAt: at, NotBefore: at}); err != nil {
+		t.Fatal(err)
+	}
+	return sp
+}
+
+// An empty channels.toml at startup makes every spool on disk an orphan, and
+// used to settle and delete the lot before anyone could put the file back.
+func TestEmptyChannelSetKeepsTheBacklog(t *testing.T) {
+	dir := t.TempDir()
+	kept := spoolItem(t, dir, "back", "r_back", time.Minute)
+	spoolItem(t, dir, "gone", "r_gone", time.Minute)
+	spoolItem(t, dir, "gone", "r_stale", 2*time.Hour) // testOpts TTL is 1h
+	e, _ := newTestEngine(t, dir)
+
+	if err := e.SetChannels(nil); err != nil {
+		t.Fatal(err)
+	}
+	if recs := readLog(t, dir); len(recs) != 0 {
+		t.Fatalf("an empty channel set settled messages: %+v", recs)
+	}
+
+	// Kept is not kept for ever: the TTL still applies with no channel to own it.
+	e.reapDisabled()
+	if got := outcomeOf(t, dir, "r_stale"); got != "dropped: expired" {
+		t.Errorf("expired message settled as %q, want dropped: expired", got)
+	}
+	if n := len(readLog(t, dir)); n != 1 {
+		t.Errorf("the sweep settled %d messages, want only the expired one", n)
+	}
+
+	// The first real set decides the rest.
+	fa := &fakeAdapter{}
+	if err := e.SetChannels([]ChannelRuntime{{ID: "back", Enabled: true, Adapter: fa}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeOf(t, dir, "r_gone"); got != "dropped: channel removed" {
+		t.Errorf("message for a removed channel settled as %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "spool", "gone")); !os.IsNotExist(err) {
+		t.Error("the removed channel's spool dir should be cleaned up")
+	}
+	for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_back") == ""; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the message for the restored channel was never delivered")
+		}
+	}
+	if got := outcomeOf(t, dir, "r_back"); got != "ok" {
+		t.Errorf("message for the restored channel settled as %q, want ok", got)
+	}
+	if n, _ := kept.count(); n != 0 {
+		t.Errorf("%d messages left in the restored channel's spool", n)
+	}
+}
+
+// A purge can fail part-way, leaving messages under an id nothing configures
+// while other channels carry on.
+func TestLeftoverSpoolExpiresAlongsideLiveChannels(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	if err := e.SetChannels([]ChannelRuntime{{ID: "live", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+		t.Fatal(err)
+	}
+	spoolItem(t, dir, "left", "r_old", 2*time.Hour)
+	sp := spoolItem(t, dir, "left", "r_new", time.Minute)
+
+	e.reapDisabled()
+	if got := outcomeOf(t, dir, "r_old"); got != "dropped: expired" {
+		t.Errorf("leftover message settled as %q, want dropped: expired", got)
+	}
+	if n, _ := sp.count(); n != 1 {
+		t.Errorf("%d leftover messages remain, want the unexpired one", n)
+	}
+}
+
+// A send accepted just as the set empties lands after the spool scan. It is part
+// of the backlog that is being kept, not a stray to clean up.
+func TestEnqueueRacingAnEmptySetIsKept(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("down") }}
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
+		t.Fatal(err)
+	}
+	// The state Enqueue finds when SetChannels(nil) runs between its two looks.
+	e.mu.Lock()
+	e.wanted = map[string]ChannelRuntime{}
+	e.mu.Unlock()
+
+	if err := e.Enqueue(note("r_race"), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeOf(t, dir, "r_race"); got != "" {
+		t.Errorf("message settled as %q, want it still queued", got)
 	}
 }

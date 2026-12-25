@@ -3,8 +3,9 @@
 // to leave a comment next to a parked channel or a rotating key is worth the
 // one dependency.
 //
-// Keys and channels hot-reload on mtime change with validate-before-swap: a
-// broken hand-edit must never blank credentials or crash the process.
+// Keys and channels hot-reload on content change with validate-before-swap: a
+// broken, blank or half-written hand-edit must never blank credentials or crash
+// the process.
 package config
 
 import (

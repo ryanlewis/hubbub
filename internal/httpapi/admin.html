@@ -360,7 +360,8 @@ label.grant:has(input:checked) .paused { color: inherit; }
 <p class="lede">
   Where notifications go. Disabling one is a pause, not a purge — the spool is
   kept, so anything queued goes out when you enable it again. Deleting one
-  settles that backlog and removes the spool for good.
+  settles that backlog and removes the spool for good, except that deleting the
+  last one leaves its backlog to expire.
 </p>
 
 {{range .Channels}}
@@ -413,10 +414,10 @@ label.grant:has(input:checked) .paused { color: inherit; }
   {{end}}
 </div>
 {{else}}
-<div class="card plain"><span class="meta">No channels yet. Add one below, fill in its settings, then enable it.</span></div>
+{{if .ChansBlank}}<div class="banner err">{{.ChansBlank}}</div>{{else}}<div class="card plain"><span class="meta">No channels yet. Add one below, fill in its settings, then enable it.</span></div>{{end}}
 {{end}}
 
-<details class="adder"{{if not .Channels}} open{{end}}>
+<details class="adder"{{if not (or .Channels .ChansBlank)}} open{{end}}>
   <summary>+ Add a channel</summary>
   <div class="inner">
     <form method="post" action="/admin/channels" class="create">
@@ -501,10 +502,10 @@ label.grant:has(input:checked) .paused { color: inherit; }
   </div>
 </div>
 {{else}}
-<div class="card plain"><span class="meta">No callers yet. Add one below to mint its first key.</span></div>
+{{if .KeysBlank}}<div class="banner err">{{.KeysBlank}}</div>{{else}}<div class="card plain"><span class="meta">No callers yet. Add one below to mint its first key.</span></div>{{end}}
 {{end}}
 
-<details class="adder"{{if not .Callers}} open{{end}}>
+<details class="adder"{{if not (or .Callers .KeysBlank)}} open{{end}}>
   <summary>+ Add a caller</summary>
   <div class="inner">
     <form method="post" action="/admin/callers" class="create">

@@ -90,7 +90,8 @@ spec follows.
   enabled or not). `SetChannels` reconciles: enabled → worker, disabled → stop
   the worker but **keep** the spool (a pause, not a purge), gone from config →
   settle the backlog and remove the spool dir. Disabled channels must still be
-  passed in, or the engine can't tell "paused" from "removed".
+  passed in, or the engine can't tell "paused" from "removed". A completely
+  empty set purges nothing: the spools stay, and the TTL sweep settles them.
 - One `worker` goroutine per channel instance, strictly serial: per-channel
   ordering is free, cooldown/pacing state lives in one goroutine, and shell-out
   adapters never race themselves.
@@ -117,10 +118,12 @@ spec follows.
 ### Config (`internal/config`)
 
 `hubbub.toml` is read once at startup. `keys.toml` and `channels.toml` are
-hot-reloaded by `Store.Watch` (2s mtime poll) with validate-before-swap — a
-broken hand-edit logs and keeps the previous set rather than blanking
-credentials. Successful channel reloads fire `OnChannelsChange`, wired in
-`main.go` to `Engine.SetChannels`.
+hot-reloaded by `Store.Watch` (2s content poll) with validate-before-swap — a
+broken or blank hand-edit logs and keeps the previous set rather than blanking
+credentials. A change loads once two polls in a row read the same bytes, so a
+half-written file is never acted on; a dashboard save hands its bytes to
+`ReloadKeysNow`/`ReloadChannelsNow` and skips that wait. Successful channel
+reloads fire `OnChannelsChange`, wired in `main.go` to `Engine.SetChannels`.
 
 Unknown keys are rejected everywhere (`rejectUnknown`), so a typo fails the load
 instead of silently taking a default. A disabled channel is type-checked but not

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"html"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryanlewis/hubbub/internal/adminauth"
 	"github.com/ryanlewis/hubbub/internal/confedit"
@@ -1102,6 +1104,140 @@ func TestCreateFormOmitsExecWithoutTheFlag(t *testing.T) {
 	s.Admin.AllowExec = true
 	if body := adminGet(t, s, "/admin", adminEmail).Body.String(); !strings.Contains(body, `value="exec"`) {
 		t.Error("the create form hides exec even with the flag on")
+	}
+}
+
+// What the deletes leave on disk is up to the editor, and may be nothing at all.
+// The store refuses a blank file from anyone but the dashboard, so this has to
+// go through both.
+func TestDeletingTheLastEntryGoesLive(t *testing.T) {
+	s, keysPath, chansPath := adminServer(t)
+	for path, src := range map[string]string{
+		keysPath:  "[dev]\nkey = \"nh_test_key_0123456789\"\nchannels = [\"ntfy\"]\n",
+		chansPath: "[ntfy]\ntype = \"ntfy\"\nserver = \"http://127.0.0.1:1\"\ntopic = \"tst\"\n",
+	} {
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := config.NewStore(&config.Config{KeysFile: keysPath, ChannelsFile: chansPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Store = store
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go store.Watch(ctx, time.Hour) // so only the save itself can load the file
+
+	k, c := etags(t, s)
+	for path, etag := range map[string]string{"/admin/callers/dev/delete": k, "/admin/channels/ntfy/delete": c} {
+		if rec := adminPost(t, s, path, adminEmail, url.Values{"etag": {etag}, "confirm": {"1"}}); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(store.Keyring().Callers()) > 0 || len(store.Channels().IDs()) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("still live: %d callers, channels %v (keys.toml %q, channels.toml %q)",
+				len(store.Keyring().Callers()), store.Channels().IDs(), read(t, keysPath), read(t, chansPath))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// The store goes on serving the old set while a file is blank, but a blank file
+// parses, so an edit used to be spliced into nothing and loaded at once: every
+// entry but the new one removed, by an operator who was shown an empty list.
+func TestBlankFileCannotBeEditedWhileTheHubIsStillUsingIt(t *testing.T) {
+	const banner = "is blank on disk"
+	for name, tc := range map[string]struct {
+		blank  func(keys, chans string) string
+		create string
+		form   url.Values
+	}{
+		"channels": {func(_, chans string) string { return chans }, "/admin/channels", url.Values{"id": {"phone"}, "type": {"ntfy"}}},
+		"callers":  {func(keys, _ string) string { return keys }, "/admin/callers", url.Values{"id": {"cron"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, keysPath, chansPath := adminServer(t)
+			path := tc.blank(keysPath, chansPath)
+			if err := os.WriteFile(path, []byte("\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if n := strings.Count(adminGet(t, s, "/admin", adminEmail).Body.String(), banner); n != 1 {
+				t.Errorf("the page says the file is blank %d times, want once", n)
+			}
+			rec := adminPost(t, s, tc.create, adminEmail, tc.form)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), banner) {
+				t.Errorf("create on a blank file = %d, want a 400 that says why", rec.Code)
+			}
+			if got := read(t, path); got != "\n" {
+				t.Errorf("the refused edit was written:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestFreshInstallCreatesItsFirstEntries(t *testing.T) {
+	s, keysPath, chansPath := adminServer(t)
+	for _, path := range []string{keysPath, chansPath} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := config.NewStore(&config.Config{KeysFile: keysPath, ChannelsFile: chansPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Store = store
+
+	if strings.Contains(adminGet(t, s, "/admin", adminEmail).Body.String(), "is blank on disk") {
+		t.Error("a hub with nothing configured was told its files need restoring")
+	}
+	for path, form := range map[string]url.Values{
+		"/admin/channels": {"id": {"phone"}, "type": {"ntfy"}},
+		"/admin/callers":  {"id": {"cron"}},
+	} {
+		if rec := adminPost(t, s, path, adminEmail, form); rec.Code != http.StatusOK {
+			t.Errorf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// The page that answers the delete is rendered before the watcher has loaded it,
+// so the file is blank and the set is not, exactly as after a truncation.
+func TestDeletingTheLastEntryIsNotMistakenForABlankFile(t *testing.T) {
+	s, keysPath, _ := adminServer(t)
+	if err := os.WriteFile(keysPath, []byte("[dev]\nkey = \"nh_test_key_0123456789\"\nchannels = []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := adminPost(t, s, "/admin/callers/dev/delete", adminEmail, url.Values{"confirm": {"1"}})
+	if rec.Code != http.StatusOK || strings.TrimSpace(read(t, keysPath)) != "" {
+		t.Fatalf("delete: %d, leaving %q", rec.Code, read(t, keysPath))
+	}
+	if strings.Contains(rec.Body.String(), "is blank on disk") {
+		t.Error("the dashboard's own delete was reported as a damaged file")
+	}
+	if rec := adminPost(t, s, "/admin/callers", adminEmail, url.Values{"id": {"next"}}); rec.Code != http.StatusOK {
+		t.Errorf("creating a caller straight after: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDeleteConfirmationSaysWhatHappensToTheBacklog(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	const gone, kept = "anything still queued for it is gone", "its spool is kept"
+	ask := func() string {
+		return adminPost(t, s, "/admin/channels/ntfy/delete", adminEmail, url.Values{}).Body.String()
+	}
+	if body := ask(); !strings.Contains(body, kept) || strings.Contains(body, gone) {
+		t.Error("deleting the only channel keeps its backlog, but the confirmation does not say so")
+	}
+	if err := os.WriteFile(chansPath, []byte(read(t, chansPath)+"\n[other]\ntype = \"ntfy\"\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if body := ask(); !strings.Contains(body, gone) || strings.Contains(body, kept) {
+		t.Error("deleting one channel of two drops its backlog, but the confirmation does not say so")
 	}
 }
 
