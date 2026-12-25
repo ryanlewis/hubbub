@@ -67,7 +67,7 @@ func FuzzNotifyBody(f *testing.F) {
 		s := newTestServerWithKeys(t, t.TempDir(), "", "[a]\ntype = \"ntfy\"\ntopic = \"t\"\n[b]\ntype = \"ntfy\"\ntopic = \"t\"\n"+
 			"[c]\ntype = \"ntfy\"\ntopic = \"t\"\n[off]\ntype = \"ntfy\"\nenabled = false\n",
 			"[dev]\nkey = \""+devKey+"\"\nchannels = [\"a\", \"b\", \"off\", \"gone\"]\n")
-		s.Window = 10 * time.Second
+		s.Window = time.Minute // a disk that stalls must not turn an answer into a 202
 		sent := map[string]*keepAdapter{"a": {}, "b": {}, "c": {}}
 		rts := []outbox.ChannelRuntime{{ID: "off"}}
 		for id, a := range sent {
