@@ -178,10 +178,10 @@ func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
 	case resp.StatusCode >= 500:
 		se := Retryable("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 		// ntfy publishes first and stores second, so its own 500 can follow a
-		// delivery: with a full disk under its cache, each one does. A proxy's 502
-		// or 504 can too. These two say that the message was not taken.
-		se.Undelivered = resp.StatusCode == http.StatusServiceUnavailable ||
-			resp.StatusCode == http.StatusInsufficientStorage
+		// delivery: with a full disk under its cache, each one does. So can a
+		// proxy's 502, 503 or 504, if it lost ntfy after passing the message on.
+		// ntfy answers 507 only before it publishes.
+		se.Undelivered = resp.StatusCode == http.StatusInsufficientStorage
 		return se
 	default:
 		return Permanent("ntfy: %d %s", resp.StatusCode, strings.TrimSpace(string(snippet))).NotDelivered()

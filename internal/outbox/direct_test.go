@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,16 +159,30 @@ func TestDirectSendIsCutOffByWhicheverLimitIsFirst(t *testing.T) {
 
 // Its turn can come just as the window closes. Cut off at once, it would leave its
 // caller with an unknown outcome for nothing.
+// Nor may it start once its caller has been told that it was not sent.
 func TestDirectSendDoesNotStartTooLate(t *testing.T) {
 	dir := t.TempDir()
 	fa := &fakeAdapter{}
 	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
-	d := &Direct{n: note("d_1"), until: time.Now()}
-	w.direct = []*Direct{d}
-	w.sendDirect()
+	late := &Direct{n: note("d_1"), until: time.Now()}
+	givenUp := &Direct{n: note("d_2"), until: time.Now().Add(time.Minute)}
+	givenUp.GiveUp()
+	for _, d := range []*Direct{late, givenUp} {
+		w.direct = []*Direct{d}
+		w.sendDirect()
+		if got := d.GiveUp(); got != directNoTurn {
+			t.Errorf("ended %q, want %q", got, directNoTurn)
+		}
+	}
 	wantCalls(t, fa)
-	if got := d.GiveUp(); got != directNoTurn {
-		t.Errorf("ended %q, want %q", got, directNoTurn)
+	wantCounted(t, w, "failed", 2)
+}
+
+func wantCounted(t *testing.T, w *worker, outcome string, n int) {
+	t.Helper()
+	line := fmt.Sprintf("notify_deliveries_total{channel=\"ch\",outcome=%q} %d\n", outcome, n)
+	if got := w.metrics.Render(); !strings.Contains(got, line) {
+		t.Errorf("metrics are\n%s\nwant %s", got, line)
 	}
 }
 
@@ -301,6 +316,7 @@ func TestDirectSendAndRateLimits(t *testing.T) {
 // The adapter knows how far it got. An error that does not say is no refusal.
 func TestDirectSendReportsWhatTheAdapterKnows(t *testing.T) {
 	for want, err := range map[string]error{
+		"ok":                                     nil,
 		"failed: 400 (":                          adapter.Permanent("400").NotDelivered(),
 		"failed: no route (":                     adapter.Retryable("no route").NotDelivered(),
 		"failed: 429 (":                          adapter.RateLimited(time.Now(), "429").NotDelivered(),
@@ -316,6 +332,11 @@ func TestDirectSendReportsWhatTheAdapterKnows(t *testing.T) {
 		if got := d.GiveUp(); !strings.HasPrefix(got, want) {
 			t.Errorf("ended %q, want %q", got, want)
 		}
+		outcome := "failed"
+		if err == nil {
+			outcome = "ok"
+		}
+		wantCounted(t, w, outcome, 1)
 	}
 }
 

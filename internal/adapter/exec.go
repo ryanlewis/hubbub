@@ -170,8 +170,8 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 	// block on an inherited pipe for as long as a grandchild cares to hold it.
 	cmd.WaitDelay = execWaitDelay
 
-	// What a script did before it failed is its own affair, so only one that never
-	// ran, or that asks to be run again, has certainly not delivered.
+	// Only a script that never ran has certainly not delivered. One that exits 75
+	// may have: that is what its curl giving up on a slow server looks like.
 	runErr := cmd.Run()
 	started := cmd.Process != nil
 	reason := execReason(stderr.String())
@@ -209,7 +209,7 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 		// No rate-limited kind here: an exit code carries no not-before, so
 		// there is nothing to honour and the generic backoff is the honest
 		// answer. A script that knows it is throttled should sleep or exit 75.
-		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", filepath.Base(a.command), code, withReason(reason)).NotDelivered()
+		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", filepath.Base(a.command), code, withReason(reason))
 	default:
 		return Permanent("exec: %s exit %d%s", filepath.Base(a.command), code, withReason(reason))
 	}

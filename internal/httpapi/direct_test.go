@@ -56,7 +56,7 @@ func TestAlertThatCannotBeQueuedIsSentOnce(t *testing.T) {
 	}{
 		"taken":        {func(http.ResponseWriter, *http.Request) {}, 200, "ok"},
 		"refused":      {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400) }, 502, "failed: ntfy: 400"},
-		"unavailable":  {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, 502, "failed: ntfy: 503"},
+		"unavailable":  {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, 502, "failed: outcome unknown: ntfy: 503"},
 		"rate limited": {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(429) }, 502, "failed: ntfy: 429"},
 		"taken, then dropped": {func(_ http.ResponseWriter, r *http.Request) {
 			io.Copy(io.Discard, r.Body)
@@ -119,6 +119,76 @@ func TestDirectSendEndsWithTheWindow(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // nothing to wait for: it is about what does not come
 	if n := hits.Load(); n != 1 {
 		t.Errorf("sent %d times, want once", n)
+	}
+}
+
+// What nobody waits for any more must not hold up the alerts behind it.
+func TestDirectSendIsCutOffWithTheWindow(t *testing.T) {
+	ended := make(chan time.Time, 1)
+	s, _, _ := unwritable(t, 0o500, func(_ http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // or the server does not notice the client leave
+		<-r.Context().Done()
+		ended <- time.Now()
+	})
+	s.Window = 200 * time.Millisecond
+	began := time.Now()
+	post(t, s.PublicMux(), "/v1/notify", devKey, alert)
+	// Without that it would go on until attempt_timeout, a second here.
+	if took := (<-ended).Sub(began); took > 700*time.Millisecond {
+		t.Errorf("the send went on for %v, want it to end with the %v window", took, s.Window)
+	}
+}
+
+// One whose curl gives up on a slow server exits like this, and the server has it.
+func TestScriptThatAsksForARetryMayHaveDelivered(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "hook.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat > "+dir+"/arrived\nexit 75\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServerWithKeys(t, dir, "", "[ntfy]\ntype = \"exec\"\ncommand = \""+script+"\"\n", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\n")
+	spool := filepath.Join(dir, "spool", "ntfy")
+	if err := os.Chmod(spool, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(spool, 0o700)
+	_, body := post(t, s.PublicMux(), "/v1/notify", devKey, alert)
+	if _, err := os.Stat(filepath.Join(dir, "arrived")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ntfyStatus(t, body); !strings.HasPrefix(got, "failed: outcome unknown") {
+		t.Errorf("answered %q for an alert that arrived", got)
+	}
+}
+
+// A 202 is a promise that the log settles. A result handed to a caller who has gone
+// would be lost instead.
+func TestQueuedAlertIsSettledInTheLog(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer up.Close()
+	dir := t.TempDir()
+	s := newTestServerWithKeys(t, dir, up.URL, "", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\n")
+	s.Window = 50 * time.Millisecond
+	rec, body := post(t, s.PublicMux(), "/v1/notify", devKey, alert)
+	close(release)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("answered %d %v, want 202", rec.Code, body)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		log, err := os.ReadFile(filepath.Join(dir, "delivery.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(log), `"kind":"terminal"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no terminal line; the log is\n%s", log)
+		}
 	}
 }
 

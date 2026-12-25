@@ -37,8 +37,8 @@ func brief(t *testing.T) context.Context {
 
 func TestNtfySaysWhetherItCanHaveArrived(t *testing.T) {
 	for status, certain := range map[int]bool{
-		400: true, 403: true, 429: true, 503: true, 507: true,
-		500: false, 502: false, 504: false, 524: false,
+		400: true, 403: true, 429: true, 507: true,
+		500: false, 502: false, 503: false, 504: false, 524: false,
 	} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			t.Parallel()
@@ -174,7 +174,7 @@ func TestExecSaysWhetherItCanHaveArrived(t *testing.T) {
 		ctx     func(*testing.T) context.Context
 		certain bool
 	}{
-		"asks to be run again":       {"#!/bin/sh\nexit 75\n", nil, true},
+		"asks to be run again":       {"#!/bin/sh\nexit 75\n", nil, false},
 		"fails, maybe after sending": {"#!/bin/sh\nexit 1\n", nil, false},
 		"killed":                     {"#!/bin/sh\nkill -9 $$\n", nil, false},
 		"out of time":                {"#!/bin/sh\nsleep 30\n", brief, false},

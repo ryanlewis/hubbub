@@ -510,12 +510,13 @@ request that cannot succeed until `channels.toml` is edited.
 
 `failed: outcome unknown…` means that the message may have arrived. hubbub could
 not queue it, tried it once, and got nothing back that settles it: no answer
-before the response window closed, a connection that broke part-way, a `500`,
-`502` or `504` from ntfy or a proxy, or a script that failed with anything but
-exit code `75`. Nothing more will come of it, in the log either. A caller that
-sends it again may deliver it twice, and one that does not may lose it. For an
-alert, send it again. A `failed: …` that says `not queued` without `outcome
-unknown` did not arrive.
+before the response window closed, a connection that broke part-way, a `5xx` from
+ntfy or a proxy (other than `507`), or a script that failed. Nothing more will come
+of it, in the log either. A caller that sends it again may deliver it twice, and
+one that does not may lose it. For an alert, send it again.
+
+A `failed: …` that says `not queued` without `outcome unknown` did not arrive, so
+send it again; later, if the channel is waiting out a rate limit.
 
 `failed: not sent, but may be queued…` is rarer. hubbub did not try it, and cannot
 read the spool to see whether it is queued. If it is, it goes out later and the
@@ -857,7 +858,8 @@ apply until a restart).
   a `202`. It is not sent if the channel is waiting out a rate limit, or is busy
   until the window closes. A send that has no answer by then is cut off, so a slow
   channel can take the alert and still be reported as `failed: outcome unknown`.
-  So can one whose connection breaks. What is already queued stays queued.
+  So can one whose connection breaks. A channel whose spool directory could never
+  be made gets no direct send. What is already queued stays queued.
 - **A channel outage is late delivery, not loss.** Messages queue through the
   outage, bounded by `queueTTL` and `spoolCapPerChannel` (evict-oldest — fresh
   news beats stale news), and drain paced and oldest-first on recovery. Setting

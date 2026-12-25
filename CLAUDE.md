@@ -117,11 +117,11 @@ spec follows.
   digest) lets go of the park and of what is stored of it; no other reload may.
 - `enqueue` writes first and evicts second, so a failed write drops nothing.
   One alert evicts at most `evictPerAlert`, since its caller is waiting.
-- A `Direct` is one attempt without a file, made by the channel's worker ahead of
-  the queue, one at a time. Only `enqueue` decides that it may happen: when the
-  write failed before the rename, or the final name is confirmed missing after it. The handler reports it, always, so
-  it never gets a terminal line. A rate limit it meets parks the channel in memory
-  only.
+- A `Direct` is one attempt without a file, made by the channel's worker ahead
+  of the queue, one at a time. Only `enqueue` decides that it may happen: when
+  the write failed before the rename, or the final name is confirmed missing
+  after it. The handler reports it, always, so it never gets a terminal line. A
+  rate limit it meets parks the channel in memory only.
 - Retry classification lives in the adapter, not the worker: adapters return
   `adapter.Permanent/Retryable/RateLimited`, and the worker only knows those
   three kinds.
