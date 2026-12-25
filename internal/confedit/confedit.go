@@ -82,7 +82,7 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	// unnoticed.
 	real, err := filepath.EvalSymlinks(f.Path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", f.Path, err)
 	}
 	_, out, err := f.Preview(etag, edit)
 	if err != nil {
@@ -96,6 +96,13 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	// Removed on every failure path below; the successful rename makes it a no-op.
 	defer os.Remove(tmp)
 
+	// A link that was pointed elsewhere is a conflict, even if both files read the
+	// same: the edit would land in one that is no longer in use.
+	if now, err := filepath.EvalSymlinks(f.Path); err != nil {
+		return nil, fmt.Errorf("%s: %w", f.Path, err)
+	} else if now != real {
+		return nil, ErrConflict
+	}
 	// Last look before the rename commits. Everything since the check above —
 	// the transform, the loader's validation, a write and two fsyncs — is
 	// milliseconds of wall clock during which an operator's SSH edit can land,
@@ -108,13 +115,6 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	if _, latest, err := f.Read(); err != nil {
 		return nil, err
 	} else if latest != etag {
-		return nil, ErrConflict
-	}
-	// The same goes for a link that was pointed elsewhere, even at a file that reads
-	// the same: the edit would land in one that is no longer in use.
-	if now, err := filepath.EvalSymlinks(f.Path); err != nil {
-		return nil, err
-	} else if now != real {
 		return nil, ErrConflict
 	}
 	if err := commit(tmp, real); err != nil {
@@ -226,6 +226,14 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
+// isTemp reports whether a file is named as os.CreateTemp names one for stage: digits
+// after the prefix. The directory may be the operator's own, a repository say, and a
+// file of theirs that only starts the same way is not ours to delete.
+func isTemp(name string) bool {
+	digits, ok := strings.CutPrefix(name, tempPrefix)
+	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
+}
+
 // SweepTemps removes leftover temp files from a write this package did not
 // finish. Called at startup: they hold credentials, and nothing else will ever
 // notice them. They lie beside the real file; the directory of a link to it is swept
@@ -249,7 +257,7 @@ func SweepTemps(paths ...string) (removed []string) {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasPrefix(e.Name(), tempPrefix) {
+			if !e.IsDir() && isTemp(e.Name()) {
 				full := filepath.Join(dir, e.Name())
 				if os.Remove(full) == nil {
 					removed = append(removed, full)

@@ -232,13 +232,18 @@ func TestNoTempFileLeftBehind(t *testing.T) {
 func TestSweepTempsRemovesOrphans(t *testing.T) {
 	f := newFile(t, "a = 1\n")
 	dir := filepath.Dir(f.Path)
-	orphan := filepath.Join(dir, tempPrefix+"crashed")
+	orphan := filepath.Join(dir, tempPrefix+"0123456789")
 	if err := os.WriteFile(orphan, []byte("secret = \"x\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	keep := filepath.Join(dir, "channels.toml")
 	if err := os.WriteFile(keep, []byte("b = 2\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	// Not named as a save names them, so somebody else's.
+	for _, name := range []string{"notes.md", "12.bak", ""} {
+		writeTo(t, filepath.Join(dir, tempPrefix+name), "mine\n")
 	}
 
 	removed := SweepTemps(f.Path, keep)

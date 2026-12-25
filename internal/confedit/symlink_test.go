@@ -221,6 +221,17 @@ func TestApplyLeavesADanglingLinkAlone(t *testing.T) {
 	}
 }
 
+// The system's own words for this name no file.
+func TestApplyNamesAPathItCannotResolve(t *testing.T) {
+	root := t.TempDir()
+	writeTo(t, filepath.Join(root, "etc"), "a file\n")
+	f := &File{Path: filepath.Join(root, "etc", "keys.toml"), Validate: tomlish}
+	_, err := f.Apply("", func(src []byte) ([]byte, error) { return src, nil })
+	if err == nil || !strings.Contains(err.Error(), f.Path) {
+		t.Errorf("Apply = %v, want %s named", err, f.Path)
+	}
+}
+
 // The real file's directory is where a crash leaves its temp file.
 func TestSweepTempsLooksBesideTheRealFile(t *testing.T) {
 	root := t.TempDir()
@@ -231,7 +242,7 @@ func TestSweepTempsLooksBesideTheRealFile(t *testing.T) {
 	dangling := filepath.Join(root, "etc", "channels.toml")
 	link(t, "../nowhere/channels.toml", dangling)
 	for _, dir := range []string{"etc", "repo"} {
-		writeTo(t, filepath.Join(root, dir, tempPrefix+"crashed"), "secret\n")
+		writeTo(t, filepath.Join(root, dir, tempPrefix+"4294967295"), "secret\n")
 	}
 	if removed := SweepTemps(path, dangling); len(removed) != 2 {
 		t.Errorf("removed %q, want the file in both directories", removed)
