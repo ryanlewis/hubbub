@@ -259,6 +259,14 @@ func requestIDFromName(name string) string {
 	return parts[2]
 }
 
+// requestIDOf is the id to settle an item under. The one in its name is for the log
+// only, where a line without any helps nobody. It is not to be sent: a name that hubbub
+// did not write can hold anything, and two files can share what looks like an id, which
+// a mail program takes for the same mail twice.
+func requestIDOf(name string, it *Item) string {
+	return cmp.Or(it.Notification.RequestID, requestIDFromName(name))
+}
+
 // count returns how many messages are pending.
 func (s *spool) count() (int, error) {
 	names, err := s.list()

@@ -578,7 +578,7 @@ func (w *worker) process(name string, it *Item) {
 		if !it.ReasonLogged {
 			it.ReasonLogged = true
 			slog.Warn("send failed; trying again until it expires", "channel", w.channelID,
-				"requestId", it.Notification.RequestID, "reason", oneLine(se.Reason))
+				"requestId", requestIDOf(name, it), "reason", oneLine(se.Reason))
 		}
 		it.NotBefore = time.Now().Add(backoff(it.Attempts))
 		it.ParkedUntil = time.Time{}
@@ -690,7 +690,7 @@ func (w *worker) reschedule(name string, it *Item) {
 // drain loop would send the same notification again every DrainPace until someone
 // restarts the process.
 func (w *worker) finishItem(name string, it *Item, o Outcome, metricOutcome string) {
-	reqID, callerID := it.Notification.RequestID, it.Notification.CallerID
+	reqID, callerID := requestIDOf(name, it), it.Notification.CallerID
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.finishLocked(name, reqID, callerID, o, metricOutcome) {
