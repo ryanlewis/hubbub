@@ -75,6 +75,23 @@ func startHeldSend(t *testing.T, e *Engine, h *heldAdapter, reqID string) {
 	waitFor(t, h.started, "the send never started")
 }
 
+// waitUntil polls the engine's state under its lock, for the moments that have
+// no channel to wait on. A sleep in its place fails on a slow machine.
+func waitUntil(t *testing.T, e *Engine, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		e.mu.Lock()
+		ok := cond()
+		e.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never happened", what)
+		}
+	}
+}
+
 func async(fn func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() { defer close(done); fn() }()
@@ -128,7 +145,7 @@ func testOpts(dir string) Options {
 		TTL:            time.Hour,
 		CapPerChannel:  100,
 		DrainPace:      time.Millisecond,
-		AttemptTimeout: time.Second,
+		AttemptTimeout: 10 * time.Second,
 	}
 }
 
@@ -1119,8 +1136,9 @@ func TestVerdictAfterStopIsRecorded(t *testing.T) {
 				e, _ := newTestEngine(t, dir)
 				fa := newHeldAdapter(tc.verdict)
 				startHeldSend(t, e, fa, "r_1")
+				w := e.workers["ch"]
 				done := async(func() { stop(e) })
-				time.Sleep(20 * time.Millisecond) // let the stop reach the worker
+				waitUntil(t, e, "the stop", func() bool { return w.ctx.Err() != nil })
 				close(fa.release)
 				waitFor(t, done, "the stop never finished")
 
@@ -1188,7 +1206,7 @@ func TestNothingIsSentAfterShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := async(func() { e.Shutdown(5 * time.Second) })
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, e, "the shutdown", func() bool { return e.closing })
 	if err := e.Enqueue(note("r_during"), "ch", false); err != nil {
 		t.Errorf("a message arriving during shutdown was refused: %v", err)
 	}
@@ -1215,7 +1233,7 @@ func TestShutdownWaitsForASendOnADisabledChannel(t *testing.T) {
 	fa := newHeldAdapter(nil)
 	startHeldSend(t, e, fa, "r_1")
 	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
 
 	done := async(func() { e.Shutdown(5 * time.Second) })
 	select {
@@ -1233,13 +1251,27 @@ func TestShutdownWaitsForASendOnADisabledChannel(t *testing.T) {
 // still going out, find it past its TTL and report it dropped.
 func TestSweepLeavesASendThatIsFinishing(t *testing.T) {
 	dir := t.TempDir()
-	opts := testOpts(filepath.Join(dir, "spool"))
-	opts.TTL = 50 * time.Millisecond
-	e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
+	e, _ := newTestEngine(t, dir)
 	fa := newHeldAdapter(nil)
 	startHeldSend(t, e, fa, "r_1")
+
+	// Age the message past its TTL while it is being sent.
+	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+	names, err := sp.list()
+	if err != nil || len(names) != 1 {
+		t.Fatalf("spool holds %v (%v), want one message", names, err)
+	}
+	it, err := sp.load(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	it.EnqueuedAt = it.EnqueuedAt.Add(-2 * time.Hour)
+	if err := sp.rewrite(names[0], it); err != nil {
+		t.Fatal(err)
+	}
+
 	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, e, "the disable", func() bool { return e.retiring["ch"] != nil })
 	e.reapDisabled()
 	close(fa.release)
 	waitFor(t, reload, "SetChannels never returned")
@@ -1275,7 +1307,7 @@ func TestShutdownNeverLosesAMessageBeingCleared(t *testing.T) {
 
 			clearing := async(func() { tc.run(e) })
 			if tc.held {
-				time.Sleep(20 * time.Millisecond)
+				waitUntil(t, e, "the removal", func() bool { return e.retiring["ch"] != nil })
 				close(fa.release)
 			} else {
 				for deadline := time.Now().Add(5 * time.Second); len(readLog(t, dir)) == 0; {
@@ -1313,9 +1345,9 @@ func TestEnqueueRacingARemovalSparesTheSendInFlight(t *testing.T) {
 
 	w.mu.Lock() // holds the request between choosing the worker and writing
 	enqueued := async(func() { _ = e.Enqueue(note("r_race"), "ch", false) })
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // nothing shows that it has got that far
 	removal := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "other", Enabled: false}}) })
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, e, "the removal", func() bool { return e.retiring["ch"] != nil })
 	w.mu.Unlock()
 	waitFor(t, enqueued, "Enqueue never returned")
 
@@ -1372,7 +1404,7 @@ func TestReloadDuringShutdownOnlyAffectsWhereAlertsQueue(t *testing.T) {
 	startHeldSend(t, e, held, "r_sending")
 	spoolItem(t, dir, "ch", "r_waiting", time.Minute)
 	stopped := async(func() { e.Shutdown(5 * time.Second) })
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, e, "the shutdown", func() bool { return e.closing })
 
 	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "new", Enabled: true, Adapter: added}}) })
 	waitFor(t, reload, "the reload waited for the drain")
