@@ -47,7 +47,9 @@ port = 2112
 # port exposed around the proxy — that header is whatever the caller says it
 # is, and so is the identity. On a tailnet, auth = "tailscale" avoids the
 # header altogether: it asks tailscaled who owns the peer address, and
-# allowed_emails then holds Tailscale login names such as "you@github".
+# allowed_emails then holds Tailscale login names such as "you@github". Open the
+# dashboard at this host's Tailscale IP address or Tailscale name; a name from
+# your own DNS is refused.
 #
 # allowed_emails has no "allow everyone": an empty list fails the load rather
 # than publishing key management to the internet.

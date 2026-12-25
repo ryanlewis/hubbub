@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -816,8 +817,9 @@ func (p *goneClient) Identify(r *http.Request) (adminauth.Identity, bool) {
 	return adminauth.Identity{Email: adminEmail}, true
 }
 
-func (*goneClient) LoginURL(string) string { return "" }
-func (*goneClient) Warning() string        { return "" }
+func (*goneClient) RefuseHost(*http.Request) string { return "" }
+func (*goneClient) LoginURL(string) string          { return "" }
+func (*goneClient) Warning() string                 { return "" }
 
 // The name in the log is the one that was let in, whether or not anybody is
 // still there when the line is written, and it is looked up once.
@@ -1256,6 +1258,103 @@ func TestToggleNeedsToSayWhichWay(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || read(t, chansPath) != before {
 			t.Errorf("%v: status %d, leaving:\n%s", form, rec.Code, read(t, chansPath))
 		}
+	}
+}
+
+// oneHost lets the operator in, at one address.
+type oneHost struct{ goneClient }
+
+const (
+	hubHost    = "hub.example"
+	hostReason = "open the dashboard at its own address"
+)
+
+func (*oneHost) RefuseHost(r *http.Request) string {
+	if r.Host == hubHost {
+		return ""
+	}
+	return hostReason
+}
+
+// Wherever an operator's identity counts, so does the address it was used at. A
+// key is good at any.
+func TestAnOperatorIsTiedToTheHostTheProviderAccepts(t *testing.T) {
+	s, keysPath, chansPath := adminServer(t)
+	writeFile(t, keysPath, read(t, keysPath)+"\n[reader]\nkey = \""+readerKey+"\"\nchannels = []\nrecent = true\n")
+	store, err := config.NewStore(&config.Config{KeysFile: keysPath, ChannelsFile: chansPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Store = store
+	guard, err := adminauth.NewGuard(&oneHost{goneClient{hangUp: func() {}}}, []string{adminEmail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Admin.Guard = guard
+	keys, chans := read(t, keysPath), read(t, chansPath)
+	ask := func(method, path, host, bearer string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Host = host
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		s.PublicMux().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Longer than the log keeps, and with characters it has to quote.
+	other := `other.example "x"` + strings.Repeat("a", maxClaimedIPBytes)
+	logged := "host " + strconv.Quote(other[:maxClaimedIPBytes]+"…") + ": "
+	refused := 0
+	for _, path := range append([]string{"/admin", "/admin/channels/ntfy/test", "/v1/recent"}, editPaths...) {
+		method, form := "POST", editForm(t, s, path)
+		if path == "/admin" || path == "/v1/recent" {
+			method, form = "GET", nil
+		}
+		rec := ask(method, path, other, "", form)
+		refused++
+		if body := rec.Body.String(); rec.Code != http.StatusForbidden || !strings.Contains(body, hostReason) || strings.Contains(body, "other.example") {
+			t.Errorf("%s: %d %s", path, rec.Code, body)
+		}
+	}
+	if read(t, keysPath) != keys || read(t, chansPath) != chans {
+		t.Error("a refused request changed a config file")
+	}
+	lines := readLog(t, keysPath)
+	if len(lines) != refused {
+		t.Errorf("logged %d lines for %d refusals", len(lines), refused)
+	}
+	for _, l := range lines {
+		detail, _ := l["detail"].(string)
+		if l["kind"] != "auth_fail" || l["actor"] != adminEmail || !strings.Contains(detail, hostReason) || !strings.Contains(detail, logged) {
+			t.Errorf("logged %v", l)
+		}
+	}
+	metrics := s.Metrics.Render()
+	for _, want := range []string{`notify_recent_reads_total{outcome="forbidden"} 1`, "notify_auth_failures_total 0"} {
+		if !strings.Contains(metrics, want+"\n") {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+	if strings.Contains(ask("GET", "/", other, "", nil).Body.String(), `href="/admin"`) {
+		t.Error("the front page links to a dashboard that would refuse")
+	}
+	if n := len(readLog(t, keysPath)); n != refused {
+		t.Errorf("leaving the link out of a public page logged %d lines", n-refused)
+	}
+	if rec := ask("GET", "/v1/recent", other, readerKey, nil); rec.Code != http.StatusOK {
+		t.Errorf("a key that may read: %d %s", rec.Code, rec.Body)
+	}
+
+	for _, path := range []string{"/admin", "/v1/recent"} {
+		if rec := ask("GET", path, hubHost, "", nil); rec.Code != http.StatusOK {
+			t.Errorf("%s at the hub's own address: %d", path, rec.Code)
+		}
+	}
+	if !strings.Contains(ask("GET", "/", hubHost, "", nil).Body.String(), `href="/admin"`) {
+		t.Error("the front page has no link for the operator")
 	}
 }
 

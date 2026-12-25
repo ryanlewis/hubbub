@@ -107,8 +107,8 @@ func (s *Server) adminLink(r *http.Request) bool {
 	if s.Admin == nil {
 		return false
 	}
-	_, _, permitted := s.Admin.Guard.Identity(r)
-	return permitted
+	_, err := s.Admin.Guard.Identity(r)
+	return err == nil
 }
 
 // adminRoutes registers the dashboard. Everything is behind the guard, and
@@ -120,6 +120,9 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	// another site posting here is a real attack, not a theoretical one.
 	csrf := http.NewCrossOriginProtection()
 
+	s.Admin.Guard.HostRefused = func(r *http.Request, id adminauth.Identity, err adminauth.HostError) {
+		s.logHostRefusal(r, "admin", id, err)
+	}
 	protect := func(h http.HandlerFunc) http.Handler {
 		return s.Admin.Guard.Protect(h)
 	}
@@ -141,6 +144,21 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /admin/callers/{id}/rotate", mutate(s.handleCallerRotate))
 	mux.Handle("POST /admin/callers/{id}/revoke", mutate(s.handleCallerRevoke))
 	mux.Handle("POST /admin/callers/{id}/delete", mutate(s.handleCallerDelete))
+}
+
+// logHostRefusal records an operator turned away for the address they used, on
+// the same kind of line as every other refusal. No auth failure is counted:
+// that is where guessed credentials show up, and this one was good. There is a
+// line for every such request, with no limit: only someone on the allowlist gets
+// far enough to cause one.
+func (s *Server) logHostRefusal(r *http.Request, where string, id adminauth.Identity, err adminauth.HostError) {
+	s.Log.Append(dlog.Record{
+		Kind:      "auth_fail",
+		Actor:     id.Email,
+		Peer:      r.RemoteAddr,
+		ClaimedIP: clip(r.Header.Get("X-Forwarded-For"), maxClaimedIPBytes),
+		Detail:    fmt.Sprintf("%s: host %q: %s", where, clip(r.Host, maxClaimedIPBytes), err),
+	})
 }
 
 // maxFormMemory is what FormValue would allow a multipart form before it goes

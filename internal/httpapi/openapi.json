@@ -273,7 +273,7 @@
             }
           },
           "403": {
-            "description": "The key is valid but not granted delivery-log access. Sending and reading are separate permissions on purpose: a send key that leaks must not also expose every other caller's notifications.",
+            "description": "The key is valid but not granted delivery-log access. Sending and reading are separate permissions on purpose: a send key that leaks must not also expose every other caller's notifications. Or no key was sent, and the operator identity does not count at the address the request used.",
             "content": {
               "application/json": {
                 "schema": {

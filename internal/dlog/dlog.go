@@ -30,7 +30,9 @@ type Record struct {
 	// caller id — a permission change is worth being able to attribute months
 	// later, and the delivery log is already the file that survives restarts
 	// and gets rotated. A read carries whichever of the two credentials was
-	// used: CallerID for a key, Actor for an operator.
+	// used: CallerID for a key, Actor for an operator. An auth_fail
+	// line has the same two, if the request had a known caller or an
+	// allowlisted operator.
 	Actor     string `json:"actor,omitempty"`
 	Action    string `json:"action,omitempty"`
 	Peer      string `json:"peer,omitempty"` // auth_fail lines
