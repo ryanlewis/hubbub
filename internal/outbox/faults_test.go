@@ -533,3 +533,101 @@ func TestStrayTempFilesAreSwept(t *testing.T) {
 		}
 	})
 }
+
+// An adapter that does not say what an error means has not said that trying again is
+// no use.
+func TestAnErrorOfNoKindIsTriedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		fa := &fakeAdapter{}
+		fa.fn = func(notify.Notification) error {
+			if len(fa.calls) == 1 {
+				return errors.New("no idea")
+			}
+			return nil
+		}
+		w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+		run(t, w)
+		if err := w.enqueue(note("r_1"), false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		wantOutcomes(t, dir, "r_1", "ok")
+	})
+}
+
+type stubbornAdapter struct{}
+
+func (stubbornAdapter) Send(ctx context.Context, _ notify.Notification) error {
+	<-ctx.Done()
+	time.Sleep(cutOffGrace / 2)
+	return nil
+}
+
+// Without the wait after a cut-off the hub would exit first, with the message still in
+// the spool, and send it again at the next start.
+func TestShutdownWaitsForASendThatGetsThroughAfterTheCutOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		e, _ := newTestEngine(t, dir)
+		set(t, e, ChannelRuntime{ID: "ch", Enabled: true, Adapter: stubbornAdapter{}})
+		enqueueOn(t, e, "r_1")
+		synctest.Wait()
+		e.Shutdown(time.Second)
+		wantOutcomes(t, dir, "r_1", "ok")
+		if n := queued(t, dir, "ch"); n != 0 {
+			t.Errorf("%d messages queued for the next start, want none", n)
+		}
+	})
+}
+
+// Either the caller who waits is told or the log is, and only once, however many
+// sweeps meet over the same message.
+func TestWhatTheEngineClearsIsSettledOnce(t *testing.T) {
+	dir := t.TempDir()
+	e, reg := newTestEngine(t, dir)
+	sp := spoolItem(t, dir, "gone", "r_waiting", time.Minute)
+	spoolItem(t, dir, "gone", "r_logged", time.Minute)
+	names, err := sp.list()
+	if err != nil || len(names) != 2 {
+		t.Fatalf("list = %v, %v", names, err)
+	}
+	told := reg.Add("r_waiting", []string{"gone"})
+	set(t, e, ChannelRuntime{ID: "other"})
+
+	const want = "dropped: channel removed"
+	select {
+	case o := <-told:
+		if o.Status != want {
+			t.Errorf("the caller was told %q, want %q", o.Status, want)
+		}
+	default:
+		t.Error("the caller who waits was not told")
+	}
+	for _, name := range names {
+		claimed, err := e.dropSpooled(sp, "gone", name, e.unownedLocked, requestIDFromName(name), "", want, "removed")
+		if claimed || err != nil {
+			t.Errorf("a second sweep over %s: %v, %v", name, claimed, err)
+		}
+	}
+	wantOutcomes(t, dir, "r_waiting")
+	wantOutcomes(t, dir, "r_logged", want)
+	for _, r := range readLog(t, dir) {
+		if r.Kind == "terminal" && r.CallerID != note("").CallerID {
+			t.Errorf("%s is settled without its caller: %+v", r.RequestID, r)
+		}
+	}
+}
+
+// A copy that someone made of a spool, say, before they cleared it.
+func TestAFolderThatIsNoChannelIsLeftAlone(t *testing.T) {
+	dir := t.TempDir()
+	spoolItem(t, dir, "ch (copy)", "r_1", 2*time.Hour)
+	e, _ := newTestEngine(t, dir)
+	set(t, e, ChannelRuntime{ID: "ch"})
+	e.reapDisabled()
+	wantOutcomes(t, dir, "r_1")
+	if n := queued(t, dir, "ch (copy)"); n != 1 {
+		t.Errorf("%d messages in the folder, want the one that was there", n)
+	}
+}
