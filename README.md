@@ -802,8 +802,9 @@ apply until a restart).
   the clock back does not make them wait for it to catch up.
 - **Retries stay on the same channel.** Timeouts, network errors and `5xx` are
   retried with backoff; `4xx` never is. A `429` re-queues honouring `Retry-After`
-  as a not-before, floored at 30s. There is no cross-channel fallback — that
-  would bypass the permission boundary.
+  as a not-before, floored at 30s. A clock that is set forward, or a suspend, can
+  end that wait early. There is no cross-channel fallback — that would bypass
+  the permission boundary.
 - **Adapters fit the message to the channel**, truncating with a marker rather
   than letting the channel reject an over-length body. ntfy takes slightly less
   than the API does: a message of exactly 4096 bytes, or a long one dense with

@@ -45,11 +45,19 @@ func clockForward(t *testing.T, w *worker, reqID string, d time.Duration) {
 	t.Helper()
 	stepBack(t, w.sp, reqID, -d)
 	file := requestFile(t, w.sp, reqID)
-	if h := w.hold[file]; !h.clock.IsZero() {
-		h.clock = h.clock.Add(-d)
-		w.hold[file] = h
+	h, held := w.hold[file]
+	if !held {
+		return
 	}
+	h.clock = h.clock.Add(-d)
+	if !measured(h.until) {
+		h.until = h.until.Add(-d)
+	}
+	w.hold[file] = h
 }
+
+// measured reports whether setting the clock leaves at alone.
+func measured(at time.Time) bool { return at != at.Round(0) }
 
 // passTime lets d go by for a held message, without the clock showing it.
 func passTime(w *worker, file string, d time.Duration) {
@@ -214,11 +222,66 @@ func TestHoldFromAnEarlierRunEndsWhenTheClockIsCorrected(t *testing.T) {
 	})
 }
 
-// Only the clock has moved, so the server that asked for the wait is still owed it.
-func TestClockSetForwardDoesNotCutAFreshHoldShort(t *testing.T) {
-	w := attemptOnce(t, adapter.RateLimited(time.Now().Add(40*time.Minute), "429"))
-	clockForward(t, w, "r_1", 5*time.Hour)
-	wantHeldFor(t, w, 40*time.Minute)
+// The clock may have been right to move: a suspended machine measures nothing
+// while its alerts age. Waiting on could cost the alert its queue_ttl.
+func TestClockSetForwardEndsAHold(t *testing.T) {
+	dir := t.TempDir()
+	first := true
+	fa := &fakeAdapter{fn: func(notify.Notification) error {
+		if first {
+			first = false
+			return adapter.RateLimited(time.Now().Add(20*time.Minute), "429")
+		}
+		return nil
+	}}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	if err := w.enqueue(note("r_1"), false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		name, it, _ := w.next()
+		if it == nil {
+			t.Fatal("not due")
+		}
+		w.process(name, it)
+		if outcomeOf(t, dir, "r_1") == "" {
+			clockForward(t, w, "r_1", w.opts.TTL-time.Minute)
+		}
+	}
+	wantOutcomes(t, dir, "r_1", "ok")
+}
+
+// The time that is left of queue_ttl caps a hold. It comes from a date on disk,
+// and still has to be measured.
+func TestClockSetBackDoesNotStretchACappedHold(t *testing.T) {
+	dir := t.TempDir()
+	fa := &fakeAdapter{fn: func(notify.Notification) error { return adapter.Retryable("gateway 503") }}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir)) // worker NOT running
+	at := time.Now().Add(-w.opts.TTL + 20*time.Second)
+	if _, err := w.sp.put(&Item{Notification: note("r_1"), Channel: "ch", EnqueuedAt: at, NotBefore: at}); err != nil {
+		t.Fatal(err)
+	}
+	name, it, _ := w.next()
+	if it == nil {
+		t.Fatal("not due")
+	}
+	w.process(name, it)
+	clockForward(t, w, "r_1", -24*time.Hour)
+	wantHeldFor(t, w, 20*time.Second)
+}
+
+func TestHoldIsMeasured(t *testing.T) {
+	for name, retryAfter := range map[string]time.Duration{"whole": time.Minute, "capped": 24 * time.Hour} {
+		w := attemptOnce(t, adapter.RateLimited(time.Now().Add(retryAfter), "429"))
+		file := requestFile(t, w.sp, "r_1")
+		next := restarted(t, w, &fakeAdapter{})
+		next.next()
+		for from, h := range map[string]hold{"this run": w.hold[file], "an earlier run": next.hold[file]} {
+			if !measured(h.until) || h.clock.IsZero() || measured(h.clock) {
+				t.Errorf("%s hold from %s: until %v, clock %v; want the first measured and the second a date", name, from, h.until, h.clock)
+			}
+		}
+	}
 }
 
 // Files from before the field existed go by the clock alone, as they always did.

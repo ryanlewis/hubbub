@@ -307,7 +307,7 @@ func (w *worker) next() (string, *Item, time.Duration) {
 		// has nothing to wait for, whatever the clock said when it came in.
 		h, held := w.hold[name]
 		if !held && it.Attempts > 0 {
-			h = storedHold(it.NotBefore, it.AttemptedAt, now)
+			h = newHold(it.NotBefore, it.AttemptedAt)
 			w.hold[name] = h
 		}
 		if left := h.left(now); left > 0 {
@@ -320,29 +320,32 @@ func (w *worker) next() (string, *Item, time.Duration) {
 	return "", nil, wait
 }
 
-// hold is a wait. One set in this run is measured, so that setting the clock
-// neither stretches it nor cuts it short. The zero hold is over.
+// hold is a wait, over when it has been measured out or when the clock passes its
+// date, whichever comes first. Only measuring would stretch it by any time the
+// machine was suspended, or by a wrong clock being put right after the start; only
+// the date, by as much as the clock is set back. Being early costs one more
+// refusal, being late can cost an alert its queue_ttl. The zero hold is over.
+//
+// Always made by newHold: a time that has been through JSON, UTC or a TTL has no
+// monotonic reading any more, and measures nothing.
 type hold struct {
-	until time.Time
-	// clock ends the hold as well, if the time gets there first. It is the date an
-	// earlier run stored. The hub can start before a wrong clock is put right, and
-	// only then does it show that the wait was over long ago.
-	clock time.Time
+	until time.Time // measured
+	clock time.Time // the date
 }
 
-// storedHold is a hold from an earlier run, given what the clock said when it was
-// set. However far the clock has been set back since, no more than the whole hold
-// is left.
-func storedHold(notBefore, set, now time.Time) hold {
-	return hold{until: now.Add(min(notBefore.Sub(now), notBefore.Sub(set))), clock: notBefore}
+// newHold is a hold until notBefore, given what the clock said when that was set.
+// If that was in an earlier run the clock can have been set back since, but no
+// more than the whole hold is left.
+func newHold(notBefore, set time.Time) hold {
+	now := time.Now()
+	return hold{
+		until: now.Add(min(notBefore.Sub(now), notBefore.Sub(set))),
+		clock: notBefore.Round(0),
+	}
 }
 
 func (h hold) left(now time.Time) time.Duration {
-	left := h.until.Sub(now)
-	if !h.clock.IsZero() {
-		left = min(left, h.clock.Sub(now))
-	}
-	return left
+	return min(h.until.Sub(now), h.clock.Sub(now))
 }
 
 // settleStuckLocked retries the removal of messages that are decided but whose
@@ -476,7 +479,7 @@ func (w *worker) reschedule(name string, it *Item) {
 	}
 	it.AttemptedAt = time.Now()
 	w.mu.Lock()
-	w.hold[name] = hold{until: it.NotBefore}
+	w.hold[name] = newHold(it.NotBefore, it.AttemptedAt)
 	w.mu.Unlock()
 	switch err := w.sp.rewrite(name, it); {
 	case os.IsNotExist(err):
