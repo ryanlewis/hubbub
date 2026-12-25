@@ -120,6 +120,9 @@ Fire a test send through one channel end to end, from the ops port:
 curl -s -X POST localhost:2112/test/ntfy
 ```
 
+On an email channel with several addresses, `ok` means at least one of them, so
+look for the others in the log. The dashboard's test button says if one was refused.
+
 The API describes itself, including the channel ids this instance has:
 
 ```sh
@@ -293,7 +296,29 @@ connection anyway, so the channel would look configured and fail every send.
 full mailbox, a fault at the server or a bare "try again later" is retried with
 the usual backoff, and holds back only its own message. SMTP has no
 `Retry-After`, and the generic retry backoff tops out at five minutes — which
-against a provider's daily quota is just a busier way to keep being refused.
+against a provider's daily quota is just a busier way to keep being refused. With
+several addresses the channel is parked only if none of them was accepted.
+
+With several addresses in `to`, `ok` means that the mail server accepted the mail
+for at least one of them. An address it refuses does not get that alert later, not
+even if the refusal was only for now: a second attempt would send everyone else a
+second copy. So a server that turns a first mail away for a few minutes makes that
+address miss it. Give an address that must not miss an alert a channel of its own.
+There every refusal that can pass is retried.
+
+As long as nobody has the mail, it is tried again for all of them. That is so if all
+are refused and any of the refusals can pass, if the connection is lost, or if the
+server puts off the whole mail with a `4xx`.
+
+Two kinds of server need the list split into several channels. One that takes only
+so many addresses per mail refuses the rest each time, so they never get anything.
+One that hangs up when it refuses an address still stops the mail for all of them,
+as if it had refused them all.
+
+When the mail went out to the others, each refused address is logged on stderr with
+the server's reason, and named nowhere else. The mail also counts in
+[`notify_partial_deliveries_total`](#operating-it). Without `[ops]` there are no
+metrics, and the log is the only sign.
 
 For iCloud specifically: `password` must be an [app-specific
 password](https://support.apple.com/en-us/102654), `from` must be your iCloud
@@ -515,7 +540,8 @@ tell delivered from dropped-silently.
 ```
 
 Branch on the status code first, `result` second. Per-channel values are `ok`,
-`queued`, `disabled`, `failed: <reason>`, or `dropped: <reason>`. `requestId`
+`queued`, `disabled`, `failed: <reason>`, or `dropped: <reason>`. For an email
+channel with several addresses, `ok` means at least one of them. `requestId`
 matches the delivery log, so a caller-side error report can be tied to hubbub's
 own record of what happened.
 
@@ -969,6 +995,7 @@ own windows:
 ```
 notify_requests_total{outcome="delivered"}
 notify_deliveries_total{channel="ntfy",outcome="ok"}
+notify_partial_deliveries_total{channel="email"}
 notify_auth_failures_total
 notify_recent_reads_total{outcome="ok"}
 process_start_time_seconds
@@ -979,6 +1006,19 @@ the `recent` grant counts as `notify_recent_reads_total{outcome="forbidden"}`
 rather than an auth failure — that counter is for spotting someone guessing
 credentials, and a dashboard configured with a send-only key is not that. An
 operator refused for the address they used counts the same way.
+
+`notify_partial_deliveries_total` counts emails that some of a channel's addresses
+got and others were refused. Every configured channel has it from the start, at 0,
+so an alert can wait for it to rise. In Prometheus:
+
+```yaml
+- alert: HubbubAddressRefused
+  expr: increase(notify_partial_deliveries_total[1h]) > 0
+```
+
+The address and the reason are in hubbub's own log at that time. The counter starts
+at 0 again with each start of the hub. So the rule misses a refusal that comes just
+before a stop, or before the first collection after a start. The log has those too.
 
 Label values are channel ids and outcomes only — never caller ids or payload
 content.

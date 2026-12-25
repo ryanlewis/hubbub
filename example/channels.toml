@@ -40,7 +40,7 @@ token = ""
 # password = "abcd-efgh-ijkl-mnop"
 # from = "you@icloud.com"
 # from_name = "hubbub"
-# to = ["you@icloud.com"]          # one or more; all get every notification
+# to = ["you@icloud.com"]          # one or more; "ok" means at least one was accepted
 # tls = "starttls"                 # starttls | implicit | none — defaults from port
 # rate_limit_cooldown = "15m"      # how long to park after a "too many messages" 4xx
 

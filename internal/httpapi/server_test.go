@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/ryanlewis/hubbub/internal/adapter"
 	"github.com/ryanlewis/hubbub/internal/config"
 	"github.com/ryanlewis/hubbub/internal/dlog"
 	"github.com/ryanlewis/hubbub/internal/metrics"
@@ -118,6 +120,92 @@ func TestNotifyDelivered(t *testing.T) {
 	}
 	if !strings.HasPrefix(body["requestId"].(string), "r_") {
 		t.Errorf("requestId = %v", body["requestId"])
+	}
+}
+
+// partAdapter delivers, but not to everyone, unless it is set to all.
+type partAdapter struct{ all bool }
+
+func (p partAdapter) Send(ctx context.Context, _ notify.Notification) error {
+	if !p.all {
+		adapter.Missed(ctx, "someone@b.test", "550 5.1.1 <someone@b.test> no such user")
+	}
+	return nil
+}
+
+// A partial delivery is `ok`, and whose address was refused is nobody's business but
+// the operator's.
+func TestPartialDeliveryNamesNoAddress(t *testing.T) {
+	dir := t.TempDir()
+	s := newTestServerWithKeys(t, dir, "http://127.0.0.1:1", "", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\nrecent = true\n")
+	if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: partAdapter{}, Settings: [32]byte{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	rec, body := post(t, s.PublicMux(), "/v1/notify", devKey, `{"title":"hi","message":"there"}`)
+	if rec.Code != http.StatusOK || body["result"] != "delivered" || body["channels"].(map[string]any)["ntfy"] != "ok" {
+		t.Errorf("answer = %d %s, want a plain ok", rec.Code, rec.Body)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/recent", nil)
+	req.Header.Set("Authorization", "Bearer "+devKey)
+	recent := httptest.NewRecorder()
+	s.PublicMux().ServeHTTP(recent, req)
+	if !strings.Contains(recent.Body.String(), `"outcome":"ok"`) {
+		t.Errorf("recent = %s", recent.Body)
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "delivery.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := s.Metrics.Render()
+	if !strings.Contains(metrics, "notify_partial_deliveries_total{channel=\"ntfy\"} 1\n") {
+		t.Errorf("metrics = %s", metrics)
+	}
+	for where, text := range map[string]string{"the answer": rec.Body.String(), "recent": recent.Body.String(), "the delivery log": string(log), "the metrics": metrics} {
+		if strings.Contains(text, "someone") {
+			t.Errorf("the address is in %s: %s", where, text)
+		}
+	}
+}
+
+// Somebody who adds an address and presses the button is looking right then.
+func TestDashboardTestSaysThatAnAddressWasRefused(t *testing.T) {
+	s, _, _ := adminServer(t)
+	press := func() string {
+		t.Helper()
+		rec := adminPost(t, s, "/admin/channels/ntfy/test", adminEmail, url.Values{})
+		if rec.Code != http.StatusOK || !strings.Contains(banner(rec), "delivered (ok)") {
+			t.Fatalf("status %d: %s", rec.Code, banner(rec))
+		}
+		return banner(rec)
+	}
+	s.Metrics.PartialDelivery("ntfy") // an earlier one is not this one
+	for i, all := range []bool{true, false, false, true} {
+		if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: partAdapter{all}, Settings: [32]byte{byte(i + 1)}}}); err != nil {
+			t.Fatal(err)
+		}
+		got := press()
+		if strings.Contains(got, "address of this channel was refused") == all || strings.Contains(got, "someone@") {
+			t.Errorf("send %d, everyone got it: %v, but the page says %q", i, all, got)
+		}
+	}
+}
+
+// busyAdapter fails, while another message to the channel goes out in part.
+type busyAdapter struct{ m *metrics.Metrics }
+
+func (b busyAdapter) Send(context.Context, notify.Notification) error {
+	b.m.PartialDelivery("ntfy")
+	return adapter.Permanent("no")
+}
+
+func TestDashboardTestThatFailedSaysOnlyThat(t *testing.T) {
+	s, _, _ := adminServer(t)
+	if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: busyAdapter{s.Metrics}, Settings: [32]byte{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	got := banner(adminPost(t, s, "/admin/channels/ntfy/test", adminEmail, url.Values{}))
+	if !strings.Contains(got, "failed: no") || strings.Contains(got, "was refused") {
+		t.Errorf("the page says %q, want only that the test failed", got)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
@@ -272,14 +273,9 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	if err := c.Mail(a.fromAddr); err != nil {
 		return a.classify(ctx, "mail from", err)
 	}
-	for _, to := range a.rcpt {
-		if err := c.Rcpt(to); err != nil {
-			return a.classify(ctx, "rcpt to", err)
-		}
-	}
-	w, err := c.Data()
+	w, refused, err := a.envelope(ctx, c)
 	if err != nil {
-		return a.classify(ctx, "data", err)
+		return err
 	}
 	if _, err := w.Write(msg); err != nil {
 		return a.classify(ctx, "write body", err)
@@ -307,7 +303,72 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// server that is slow to answer, and a direct send whose window closed
 	// meanwhile would be reported as cut off.
 	_ = c.Text.PrintfLine("QUIT")
+	for _, r := range refused {
+		Missed(ctx, r.addr, r.reason)
+	}
 	return nil
+}
+
+type refusal struct{ addr, reason string }
+
+// envelope names everyone the mail is for, and opens it for those the server
+// accepts. One dead address must not keep an alert from the rest. A refusal that
+// may pass is no exception: a retry sends to the whole list, so it would give
+// everyone else a second copy.
+//
+// It is an error if nobody is left. Nobody has the mail then, so if any of the
+// refusals can pass, all of them are tried again.
+func (a *smtpAdapter) envelope(ctx context.Context, c *smtp.Client) (io.WriteCloser, []refusal, error) {
+	var refused []refusal
+	var worst *SendError
+	justRefused := false
+	fail := func(stage string, err error) error {
+		// Some servers refuse an address and hang up. That is a refusal of all, and
+		// must not be retried as a lost connection if none of them can pass.
+		if justRefused && ctx.Err() == nil && hungUp(err) {
+			return worst
+		}
+		se := a.classify(ctx, stage, err)
+		if n := len(refused); n > 0 {
+			se.Reason += fmt.Sprintf(" (after %d refused, the last with %s)", n, refused[n-1].reason)
+		}
+		return se
+	}
+	for _, to := range a.rcpt {
+		err := c.Rcpt(to)
+		if err == nil {
+			justRefused = false
+			continue
+		}
+		var reply *textproto.Error
+		// A 421 is about the connection, which the server is closing.
+		if !errors.As(err, &reply) || reply.Code < 400 || reply.Code == 421 {
+			return nil, nil, fail("rcpt to", err)
+		}
+		justRefused = true
+		se := a.classify(ctx, "rcpt to", err)
+		refused = append(refused, refusal{to, fmt.Sprintf("%d %s", reply.Code, reply.Msg)})
+		if worst == nil || se.Kind > worst.Kind {
+			worst = se
+		}
+	}
+	if len(refused) == len(a.rcpt) {
+		return nil, nil, worst
+	}
+	w, err := c.Data()
+	if err != nil {
+		return nil, nil, fail("data", err)
+	}
+	return w, refused, nil
+}
+
+// hungUp tells a connection that the other side has closed from one that is slow.
+func hungUp(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return !ne.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (a *smtpAdapter) clientTLS() *tls.Config {

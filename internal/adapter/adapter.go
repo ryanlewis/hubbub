@@ -14,6 +14,8 @@ import (
 
 type Kind int
 
+// In order of how far a refusal reaches: this message for good, this message for
+// now, the whole channel for now. Of several, smtp goes by the last.
 const (
 	// KindPermanent: the request won't get better; never retried.
 	KindPermanent Kind = iota
@@ -85,7 +87,29 @@ func FinalWait(ctx context.Context, wait time.Duration) (context.Context, contex
 	if ends, ok := ctx.Deadline(); !offered || ctx.Err() != nil || !ok || ends.After(until) {
 		return context.WithCancel(ctx)
 	}
-	return context.WithDeadline(base, until)
+	// What else the worker has put into ctx has to stay reachable.
+	longer, cancel := context.WithDeadline(context.WithoutCancel(ctx), until)
+	stop := context.AfterFunc(base, cancel)
+	return longer, func() { stop(); cancel() }
+}
+
+type missedKey struct{}
+
+// WithMissed has f told what the adapter that gets ctx reports with Missed.
+func WithMissed(ctx context.Context, f func(target, reason string)) context.Context {
+	return context.WithValue(ctx, missedKey{}, f)
+}
+
+// Missed is for an adapter whose channel has several targets, and that has
+// delivered the message, but not to this one. Send still returns nil. An error of
+// its own kind was the alternative, but wherever that went unnoticed it would be
+// retried, and everyone else would get a second copy.
+//
+// reason may be the upstream's own words.
+func Missed(ctx context.Context, target, reason string) {
+	if f, ok := ctx.Value(missedKey{}).(func(target, reason string)); ok {
+		f(target, reason)
+	}
 }
 
 // Decode fills v from a channel instance's config block. Adapters call it with
