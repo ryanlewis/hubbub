@@ -19,6 +19,7 @@ package tomledit
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -437,13 +438,32 @@ func Body(src []byte, id string) ([]byte, error) {
 
 // ReplaceBody swaps a table's body, leaving its header, its leading comments
 // and every other byte of the file untouched.
+//
+// A block ends at a blank line with only comments after it. Comments at the end
+// of the new body are the block's own, and past that line the next edit would
+// not find them, so the blank lines above them are taken out.
 func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 	start, end, err := BodySpan(src, id)
 	if err != nil {
 		return nil, err
 	}
 	body = normalise(body, dominantEOL(src))
-	return splice(src, start, end, body), nil
+	for {
+		out := splice(src, start, end, body)
+		in, err := Body(out, id)
+		if err != nil || !bytes.HasPrefix(body, in) {
+			return nil, fmt.Errorf("the new settings do not read back as the %q block: %w", id, cmp.Or(err, ErrUnsupported))
+		}
+		rest := body[len(in):]
+		comments := bytes.TrimLeft(rest, " \t\r\n")
+		if len(comments) == 0 {
+			return out, nil
+		}
+		if len(comments) == len(rest) {
+			return nil, fmt.Errorf("%w: the end of the new settings would be left outside the %q block", ErrUnsupported, id)
+		}
+		body = slices.Concat(in, comments)
+	}
 }
 
 // ReplaceBlock swaps a table's whole block.

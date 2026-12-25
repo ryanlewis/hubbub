@@ -73,11 +73,13 @@ func TestSavingKeepsMaskedCredentials(t *testing.T) {
 		{"uncommented", "#  password = \"pa55-word\"\n", "password = \"••••••••\"\n", "password = \"pa55-word\"\n"},
 		{"above an old one commented out", "password = \"pa55-word\"\n# password = \"old-word\"\n", "host = \"h\"\npassword = \"••••••••\"\n# password = \"••••••••\"\n", "host = \"h\"\npassword = \"pa55-word\"\n# password = \"old-word\"\n"},
 		{"beside a mask already commented out", "password = \"pa55-word\"\n# password = \"••••••••\"\n", "host = \"h\"\npassword = \"••••••••\"\n# password = \"••••••••\"\n", "host = \"h\"\npassword = \"pa55-word\"\n# password = \"••••••••\"\n"},
-		{"bullets in prose", "password = \"pa55-word\"\n", "# it shows as \"••••••••\" here •\npassword = \"••••••••\"\n", "# it shows as \"••••••••\" here •\npassword = \"pa55-word\"\n"},
+		{"below bullets that were there", "# it shows as •••••••• here\npassword = \"pa55-word\" # not \"••••••••\"\n", "host = \"h\"\n# it shows as •••••••• here\npassword = \"••••••••\" # not \"••••••••\"\n", "host = \"h\"\n# it shows as •••••••• here\npassword = \"pa55-word\" # not \"••••••••\"\n"},
+		{"commented out, last, after a blank line", "\npassword = \"pa55-word\"\n", "\n# password = \"••••••••\"\n", "# password = \"pa55-word\"\n"},
+		{"commented out below other comments", "\n# mail\n\npassword = \"pa55-word\"\n", "\n# mail\n\n# password = \"••••••••\"\n", "# mail\n# password = \"pa55-word\"\n"},
 		{"over several lines", "password = \"\"\"\npa55\n  word\"\"\"\n", "password = \"••••••••\" # note\n", "password = \"\"\"\npa55\n  word\"\"\" # note\n"},
 		{"escapes as written", `password = "p\u0061\"55\\"` + "\n", "password = \"••••••••\"\n", `password = "p\u0061\"55\\"` + "\n"},
 		{"one bullet of its own", "password = \"pa•55-word\"\n", "password = \"••••••••\"\nhost = \"h\"\n", "password = \"pa•55-word\"\nhost = \"h\"\n"},
-		{"a bullet in a public setting", "from_name = \"a\"\n", "from_name = \"a • b\"\n", "from_name = \"a • b\"\n"},
+		{"a bullet in a public setting", "from_name = \"a • b\"\n", "from_name = \"a • b\"\nhost = \"h\"\n", "from_name = \"a • b\"\nhost = \"h\"\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, chansPath := adminServer(t)
@@ -114,9 +116,9 @@ func TestSavingRefusesAMaskItCannotPlace(t *testing.T) {
 	for _, tc := range []struct{ name, disk, submitted, want string }{
 		{"renamed", "password = \"pa55-word\"\n", "passwd = \"••••••••\"\n", "passwd was left as"},
 		{"duplicated", "password = \"pa55-word\"\n", "password = \"••••••••\"\npassword = \"••••••••\"\n", "already been defined"},
-		{"typed inside the mask", "password = \"pa55-word\"\n", "password = \"••••••••x\"\n", "password still has part of the mask"},
-		{"part of the mask", "password = \"pa55-word\"\n", "password = \"•••\"\n", "password still has part of the mask"},
-		{"in an escape", "password = \"pa55-word\"\n", `password = "\u2022\u2022"` + "\n", "password still has part of the mask"},
+		{"typed inside the mask", "password = \"pa55-word\"\n", "password = \"••••••••x\"\n", "password has a • in it"},
+		{"part of the mask", "password = \"pa55-word\"\n", "password = \"•••\"\n", "password has a • in it"},
+		{"in an escape", "password = \"pa55-word\"\n", `password = "\u2022\u2022"` + "\n", "password has a • in it"},
 		{"one of a list removed", "tokens = [\"t0ken-one\", \"t0ken-two\"]\n", "tokens = [\"••••••••\"]\n", "tokens: it is not clear"},
 		{"one of a list replaced", "tokens = [\"t0ken-one\", \"t0ken-two\"]\n", "tokens = [\"new-token\", \"••••••••\"]\n", "tokens: it is not clear"},
 		{"entries swapped", "tokens = [1, \"t0ken-one\", 2, \"t0ken-two\"]\n", "tokens = [2, \"••••••••\", 1, \"••••••••\"]\n", "tokens: it is not clear"},
@@ -125,10 +127,22 @@ func TestSavingRefusesAMaskItCannotPlace(t *testing.T) {
 		{"swapped with a commented-out one", "password = \"pa55-word\"\n# password = \"old-word\"\n", "# password = \"••••••••\"\npassword = \"••••••••\"\n", "password: it is not clear"},
 		{"one of the two deleted", "password = \"pa55-word\"\n# password = \"old-word\"\n", "password = \"••••••••\"\n", "password: it is not clear"},
 		{"kept and commented out", "password = \"pa55-word\"\n", "password = \"••••••••\"\n# password = \"••••••••\"\n", "password: it is not clear"},
-		{"commented out with more after it", "password = \"pa55-word\"\n", "# password = \"••••••••\" for now\n", "password is commented out in a way that loses"},
-		{"commented out without its quotes", "password = \"pa55-word\"\n", "# password = ••••••••\n", "password is commented out in a way that loses"},
-		{"a list commented out over several lines", "tokens = [\n  \"t0ken-one\",\n]\n", "# tokens = [\n#   \"••••••••\",\n# ]\n", "tokens is commented out in a way that loses"},
-		{"one of a list commented out", "tokens = [\n  \"t0ken-one\",\n  \"t0ken-two\",\n]\n", "tokens = [\n  \"••••••••\",\n#  \"••••••••\",\n]\n", "tokens is commented out in a way that loses"},
+		{"commented out with more after it", "password = \"pa55-word\"\n", "# password = \"••••••••\" for now\n", "line 3 "},
+		{"commented out without its quotes", "password = \"pa55-word\"\n", "# password = ••••••••\n", "line 3 "},
+		{"commented out and altered", "password = \"pa55-word\"\n", "# password = •••••••\n", "line 3 "},
+		{"commented out as a note", "password = \"pa55-word\"\n", "# password: \"••••••••\"\n", "line 3 "},
+		{"in a note below its replacement", "password = \"pa55-word\"\n", "password = \"new-one\"\n# old password: \"••••••••\"\n", "line 4 "},
+		{"in a note beside its replacement", "password = \"pa55-word\"\n", "password = \"new-one\" # was \"••••••••\"\n", "password (line 3) "},
+		{"in a note without quotes", "password = \"pa55-word\"\n", "password = \"new-one\" # was ••••••••\n", "password (line 3) "},
+		{"in a note beside a commented-out replacement", "password = \"pa55-word\"\n", "# password = \"new-one\" # was \"••••••••\"\n", "line 3 "},
+		{"commented out beside its replacement", "password = \"pa55-word\"\n", "password = \"new-one\" # password = \"••••••••\"\n", "password (line 3) "},
+		{"commented out beside another setting", "password = \"pa55-word\"\nhost = \"h\"\n", "host = \"h\" # password = \"••••••••\"\n", "host (line 3) "},
+		{"inside another value", "password = \"pa55-word\"\n", "server = \"https://u:••••••••@h\"\n", "server (line 3) "},
+		{"a second copy of bullets that were there", "# •••\npassword = \"pa55-word\"\n", "# •••\n# •••\npassword = \"••••••••\"\n", "line 4 "},
+		{"a new credential with a bullet", "password = \"pa55-word\"\n", "password = \"a•b\"\n", "edit the file by hand"},
+		{"a list commented out over several lines", "tokens = [\n  \"t0ken-one\",\n]\n", "# tokens = [\n#   \"••••••••\",\n# ]\n", "line 4 "},
+		{"a note on a list's first line changed", "tokens = [ # prod, dev\n  \"t0ken-one\",\n  \"t0ken-two\",\n]\n", "tokens = [ # dev, prod\n  \"••••••••\",\n  \"••••••••\",\n]\n", "tokens: it is not clear"},
+		{"one of a list commented out", "tokens = [\n  \"t0ken-one\",\n  \"t0ken-two\",\n]\n", "tokens = [\n  \"••••••••\",\n#  \"••••••••\",\n]\n", "tokens (line 5) "},
 		{"in a public setting", "host = \"h\"\n", "host = \"••••••••\"\n", "host was left as"},
 		{"the mask on disk", "password = \"••••••••\"\n", "password = \"••••••••\"\nhost = \"h\"\n", "password holds the mask on disk"},
 	} {
@@ -327,5 +341,44 @@ func TestCommentedOutCredentialStaysHidden(t *testing.T) {
 	saveSettings(t, s, "x", submitted, true)
 	if body, _ := openEditor(t, s, "x"); strings.Contains(body, "pa55-word") {
 		t.Errorf("the editor shows it:\n%s", body)
+	}
+}
+
+// A file that would come out of the form differently is left as it is when
+// nothing was typed, confirmed or not.
+func TestSavingUnchangedKeepsLineEndings(t *testing.T) {
+	for _, file := range []string{
+		"[x]\ntype = \"smtp\"\nenabled = false\npassword = \"pa55-word\"",
+		"[x]\r\ntype = \"smtp\"\r\nenabled = false\r\npassword = \"pa55-word\"",
+		"[x]\ntype = \"smtp\"\nenabled = false\r\npassword = \"\"\"pa55\r\nword\"\"\"\n",
+		"\ufeff[x]\ntype = \"smtp\"\nenabled = false\n\n# password = \"pa55-word\"\n",
+	} {
+		s, _, chansPath := adminServer(t)
+		writeFile(t, chansPath, file)
+		body, _ := openEditor(t, s, "x")
+		if rec := saveSettings(t, s, "x", body, true); rec.Code != http.StatusOK {
+			t.Errorf("%q: status %d: %s", file, rec.Code, banner(rec))
+		}
+		if got := read(t, chansPath); got != file {
+			t.Errorf("got  %q\nwant %q", got, file)
+		}
+	}
+}
+
+// The most ordinary layout there is: the credential last, a blank line above it
+// and another block below. Commented out, it has to be there on the next visit.
+func TestCommentedOutCredentialComesBack(t *testing.T) {
+	const next = "\n[y]\ntype = \"smtp\"\nenabled = false\n"
+	s, _, chansPath := adminServer(t)
+	writeFile(t, chansPath, parkedHead+"\npassword = \"pa55-word\"\n"+next)
+	body, _ := openEditor(t, s, "x")
+	saveSettings(t, s, "x", strings.Replace(body, "password", "# password", 1), true)
+	if got, want := read(t, chansPath), parkedHead+"# password = \"pa55-word\"\n"+next; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	body, _ = openEditor(t, s, "x")
+	saveSettings(t, s, "x", strings.Replace(body, "# password", "password", 1), true)
+	if got, want := read(t, chansPath), parkedHead+"password = \"pa55-word\"\n"+next; got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }

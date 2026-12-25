@@ -234,7 +234,19 @@ func (s *Server) handleChannelSettings(w http.ResponseWriter, r *http.Request) {
 		if err := verifiedSpan(src, id); err != nil {
 			return nil, err
 		}
-		body, err := unmaskSecrets(body, src, id)
+		original, err := tomledit.Body(src, id)
+		if err != nil {
+			return nil, err
+		}
+		page, err := maskSecrets(original)
+		if err != nil {
+			return nil, err
+		}
+		page = []byte(tomledit.Normalise(string(page), src))
+		if bytes.Equal(body, page) {
+			return src, nil // nothing typed; the form alone can change line endings
+		}
+		body, err = unmaskSecrets(body, page, original, src)
 		if err != nil {
 			return nil, err
 		}
