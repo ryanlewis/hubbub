@@ -24,22 +24,22 @@ type Store struct {
 	keysFile     *watchedFile
 	channelsFile *watchedFile
 
-	// OnChannelsChange is invoked (from the watch goroutine) after a
-	// successful channels reload, so the outbox can rebuild its workers.
+	// OnChannelsChange is invoked (from the channels file's watch goroutine)
+	// after a successful channels reload, so the outbox can rebuild its workers.
 	OnChannelsChange func(*ChannelSet)
-
-	// reload wakes the watcher early. Buffered at 1 and sent to without
-	// blocking: a pending wake-up already covers any number of callers.
-	reload chan struct{}
 }
 
-// watchedFile is the reload state of one config file. Everything but saved
-// belongs to the watch goroutine alone.
+// watchedFile is the reload state of one config file. Everything but wake and
+// the dashboard's saves belongs to that file's watch goroutine alone.
 type watchedFile struct {
 	path    string
 	what    string // names the file in log lines
 	load    func(src []byte) error
 	changed func() // runs after a reload, not after the load at startup
+
+	// wake brings the next look at the file forward. Buffered at 1 and sent to
+	// without blocking: a pending wake-up already covers any number of callers.
+	wake chan struct{}
 
 	// Content hash of the last *successful* load, and a token for the last
 	// failure already reported. A file is retried every poll until it loads, so
@@ -64,11 +64,12 @@ type watchedFile struct {
 }
 
 func NewStore(cfg *Config) (*Store, error) {
-	s := &Store{reload: make(chan struct{}, 1)}
+	s := &Store{}
 	s.keysFile = &watchedFile{path: cfg.KeysFile, what: "keys", load: s.loadKeys, changed: s.keysChanged}
 	s.channelsFile = &watchedFile{path: cfg.ChannelsFile, what: "channels", load: s.loadChannels, changed: s.channelsChanged}
 
 	for _, f := range []*watchedFile{s.keysFile, s.channelsFile} {
+		f.wake = make(chan struct{}, 1)
 		src, hash, err := readHashed(f.path)
 		if err != nil {
 			return nil, err
@@ -136,7 +137,16 @@ func (s *Store) channelsChanged() {
 // Watch polls both files until ctx is done. A hand edit is live within two
 // intervals of the last write to the file, which is what bounds revocation
 // latency; a few seconds keeps "revoke in under a minute" honest.
+//
+// Each file has a goroutine of its own because OnChannelsChange waits for a
+// retired channel's last send to finish. On a shared one, a revoked key would go
+// on authenticating for as long as that took.
 func (s *Store) Watch(ctx context.Context, interval time.Duration) {
+	go s.keysFile.watch(ctx, interval)
+	s.channelsFile.watch(ctx, interval)
+}
+
+func (f *watchedFile) watch(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -144,14 +154,17 @@ func (s *Store) Watch(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.pollOnce()
+			f.check(true)
 			// A channel reload can block for seconds on a retiring worker, with
 			// the next tick queued behind it. Unreset, that tick and the one after
 			// could fall any distance apart, and it is the full interval between
 			// two polls that tells a finished file from one still being written.
 			t.Reset(interval)
-		case <-s.reload:
-			s.loadSaved()
+		case <-f.wake:
+			// Not a poll: it lands at an arbitrary moment, so counting it would let
+			// two reads a millisecond apart wave through a hand edit that is
+			// half-way through being written.
+			f.check(false)
 		}
 	}
 }
@@ -163,42 +176,26 @@ func (s *Store) Watch(ctx context.Context, interval time.Duration) {
 // to be half-finished.
 //
 // It signals rather than reloading inline, deliberately. The reload state is
-// unsynchronised, and safe only because exactly one goroutine — the watcher —
-// ever touches it; reloading from an HTTP handler would race those fields and
+// unsynchronised, and safe only because exactly one goroutine — the file's
+// watcher — ever touches it; reloading from an HTTP handler would race those fields and
 // could run two OnChannelsChange callbacks (and so two Engine.SetChannels
 // reconciles) concurrently, which today cannot happen. Waking the owner keeps
 // that property for free.
 //
 // Non-blocking: a wake-up already queued covers this caller too, and the
 // ticker is the backstop if the wake-up's read fails.
-func (s *Store) ReloadKeysNow(saved []byte) { s.reloadNow(s.keysFile, saved) }
+func (s *Store) ReloadKeysNow(saved []byte) { s.keysFile.reloadNow(saved) }
 
 // ReloadChannelsNow is ReloadKeysNow for the channels file.
-func (s *Store) ReloadChannelsNow(saved []byte) { s.reloadNow(s.channelsFile, saved) }
+func (s *Store) ReloadChannelsNow(saved []byte) { s.channelsFile.reloadNow(saved) }
 
-func (s *Store) reloadNow(f *watchedFile, saved []byte) {
+func (f *watchedFile) reloadNow(saved []byte) {
 	// Before the wake-up, or the watcher could run and find nothing to load.
 	f.addSaved(hashOf(saved))
 	select {
-	case s.reload <- struct{}{}:
+	case f.wake <- struct{}{}:
 	default:
 	}
-}
-
-// pollOnce reloads either file whose content has changed since it last loaded
-// and has stopped changing.
-func (s *Store) pollOnce() {
-	s.keysFile.check(true)
-	s.channelsFile.check(true)
-}
-
-// loadSaved handles a dashboard wake-up. It loads what the dashboard saved and
-// nothing else, and does not count as a poll: it lands at an arbitrary moment,
-// so counting it would let two reads a millisecond apart wave through a hand
-// edit that is half-way through being written, to either file.
-func (s *Store) loadSaved() {
-	s.keysFile.check(false)
-	s.channelsFile.check(false)
 }
 
 // check reads the file once and loads it if it is due. polling says whether this

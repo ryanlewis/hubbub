@@ -176,8 +176,8 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 	if runErr == nil {
 		return nil
 	}
-	// The parent context ending is a shutdown or a config reload, and the
-	// worker reads that as "no verdict" and leaves the message spooled. Only
+	// The parent context ending is a shutdown or a config reload that could not
+	// wait any longer, and the worker reads that as "no verdict" and leaves the message spooled. Only
 	// the per-attempt deadline is this adapter's to classify, and a script that
 	// ran long is the textbook retryable failure.
 	if ctx.Err() != nil {

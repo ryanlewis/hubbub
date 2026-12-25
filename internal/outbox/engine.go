@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,8 +22,8 @@ import (
 	"github.com/ryanlewis/hubbub/internal/notify"
 )
 
-// stopGrace bounds how long SetChannels waits for a retired worker to finish
-// its current attempt before its spool is purged.
+// stopGrace bounds how long SetChannels waits for retired workers to finish
+// their current attempts before cutting them off and purging their spools.
 const stopGrace = 15 * time.Second
 
 // reapInterval is how often spools no worker is draining are swept for expired
@@ -57,21 +59,32 @@ type Engine struct {
 	log     *dlog.Logger
 	metrics *metrics.Metrics
 
-	mu      sync.Mutex
-	workers map[string]*worker
-	wanted  map[string]ChannelRuntime // every configured channel, enabled or not
-	baseCtx context.Context
+	mu       sync.Mutex
+	workers  map[string]*worker
+	retiring map[string]*worker        // stopped by SetChannels, send still finishing
+	wanted   map[string]ChannelRuntime // every configured channel, enabled or not
+
+	// baseCtx is every worker's parent, so stopAll reaches one that Enqueue
+	// starts after Shutdown as well as those already running.
+	baseCtx  context.Context
+	stopAll  context.CancelFunc
+	shutdown sync.Once
+	drained  chan struct{}
 }
 
 func NewEngine(ctx context.Context, opts Options, reg *Registry, log *dlog.Logger, m *metrics.Metrics) *Engine {
+	ctx, stopAll := context.WithCancel(ctx)
 	e := &Engine{
-		opts:    opts,
-		reg:     reg,
-		log:     log,
-		metrics: m,
-		workers: make(map[string]*worker),
-		wanted:  make(map[string]ChannelRuntime),
-		baseCtx: ctx,
+		opts:     opts,
+		reg:      reg,
+		log:      log,
+		metrics:  m,
+		workers:  make(map[string]*worker),
+		retiring: make(map[string]*worker),
+		wanted:   make(map[string]ChannelRuntime),
+		baseCtx:  ctx,
+		stopAll:  stopAll,
+		drained:  make(chan struct{}),
 	}
 	go e.reapLoop()
 	return e
@@ -121,6 +134,7 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 			w.stop()
 			retired = append(retired, w)
 			delete(e.workers, id)
+			e.retiring[id] = w
 			slog.Info("outbox worker stopped", "channel", id)
 		}
 	}
@@ -142,9 +156,12 @@ func (e *Engine) SetChannels(chs []ChannelRuntime) error {
 
 	// Outside the lock: retired workers may still be inside an attempt, and
 	// their spool must not be purged from under them.
+	drain(retired, stopGrace)
+	e.mu.Lock()
 	for _, w := range retired {
-		w.wait(stopGrace)
+		delete(e.retiring, w.channelID)
 	}
+	e.mu.Unlock()
 	e.purgeOrphanSpools(want)
 
 	return errors.Join(errs...)
@@ -289,6 +306,9 @@ func (e *Engine) reapLoop() {
 // configured channel owns, whether that was kept because nothing is configured
 // or because its purge failed part-way.
 //
+// A channel whose last send is still finishing is left for the next sweep:
+// expiring that item would report a message dropped as it is being delivered.
+//
 // An emptied directory is left for the next purge. Removing it here could pull
 // it out from under a worker starting on the same id, whose every enqueue would
 // then fail.
@@ -309,6 +329,7 @@ func (e *Engine) reapDisabled() {
 			ids = append(ids, ent.Name())
 		}
 	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return e.retiring[id] != nil })
 	e.mu.Unlock()
 	for _, id := range ids {
 		e.expireSpool(id)
@@ -410,24 +431,28 @@ func (e *Engine) Enqueue(n notify.Notification, channel string, test bool) error
 	return nil
 }
 
-// Shutdown stops every worker and waits for in-flight attempts to settle.
-// A delivery that lands in the shutdown window has already unlinked its spool
-// file by the time it writes its terminal line — so without this wait the
-// process exits (or the delivery log closes) first and that outcome is lost
-// from the only place a 202's promise gets settled, with nothing left on disk
-// to re-settle at next boot.
+// Shutdown stops every worker and waits for in-flight attempts to settle,
+// cutting off any still going after timeout.
+//
+// Without the wait a send the upstream has already accepted would go out again
+// at the next start. One that lands in the shutdown window has also unlinked its
+// spool file by the time it writes its terminal line, so exiting (or closing the
+// delivery log) first would lose that outcome from the only place a 202's
+// promise gets settled, with nothing left on disk to re-settle at next boot.
+//
+// The stopped workers stay registered, so Enqueue goes on spooling for the next
+// start. Only the first call does anything; a later one waits for it.
 func (e *Engine) Shutdown(timeout time.Duration) {
-	e.mu.Lock()
-	ws := make([]*worker, 0, len(e.workers))
-	for id, w := range e.workers {
-		w.stop()
-		ws = append(ws, w)
-		delete(e.workers, id)
-	}
-	e.mu.Unlock()
-
-	deadline := time.Now().Add(timeout)
-	for _, w := range ws {
-		w.wait(max(time.Until(deadline), 0))
-	}
+	e.shutdown.Do(func() {
+		e.stopAll()
+		e.mu.Lock()
+		ws := slices.Concat(slices.Collect(maps.Values(e.workers)), slices.Collect(maps.Values(e.retiring)))
+		e.mu.Unlock()
+		drain(ws, timeout)
+		close(e.drained)
+	})
 }
+
+// Drained is closed when Shutdown has finished with the last send. Nothing will
+// be delivered after that, so there is no outcome left to wait for.
+func (e *Engine) Drained() <-chan struct{} { return e.drained }

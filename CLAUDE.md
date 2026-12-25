@@ -94,7 +94,10 @@ spec follows.
   empty set purges nothing: the spools stay, and the TTL sweep settles them.
 - One `worker` goroutine per channel instance, strictly serial: per-channel
   ordering is free, cooldown/pacing state lives in one goroutine, and shell-out
-  adapters never race themselves.
+  adapters never race themselves. Stopping a worker never cancels the send it is
+  on: `drain` waits for it, then cuts it off when the caller's grace runs out. A
+  verdict that arrives after the stop is recorded like any other; a cut-off send
+  has none, and its message stays spooled untouched.
 - `spool`: one JSON file per pending message, named
   `<class>-<enqueue-nanos>-<requestID>.json`, so lexicographic sort *is*
   delivery order (class `0` = test sends jump the queue). Atomic rename is the
@@ -122,8 +125,10 @@ hot-reloaded by `Store.Watch` (2s content poll) with validate-before-swap — a
 broken or blank hand-edit logs and keeps the previous set rather than blanking
 credentials. A change loads once two polls in a row read the same bytes, so a
 half-written file is never acted on; a dashboard save hands its bytes to
-`ReloadKeysNow`/`ReloadChannelsNow` and skips that wait. Successful channel
-reloads fire `OnChannelsChange`, wired in `main.go` to `Engine.SetChannels`.
+`ReloadKeysNow`/`ReloadChannelsNow` and skips that wait. Each file has its own
+watch goroutine, so a channel reload waiting on a last send cannot hold up a key
+revocation. Successful channel reloads fire `OnChannelsChange`, wired in
+`main.go` to `Engine.SetChannels`.
 
 Unknown keys are rejected everywhere (`rejectUnknown`), so a typo fails the load
 instead of silently taking a default. A disabled channel is type-checked but not

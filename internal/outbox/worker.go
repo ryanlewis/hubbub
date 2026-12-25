@@ -18,6 +18,10 @@ import (
 // Retry-After asked for.
 const rateLimitFloor = 30 * time.Second
 
+// cutOffGrace is how long a cut-off send gets to notice. The built-in adapters
+// give up as soon as their context ends.
+const cutOffGrace = time.Second
+
 // worker is the single serial delivery goroutine for one channel instance.
 // Serial by design: exec scripts never race themselves, per-channel ordering
 // is free, and cooldown/pacing state lives in exactly one goroutine.
@@ -35,7 +39,13 @@ type worker struct {
 	// stop() can never observe a half-constructed worker.
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{} // closed when run returns
+	// sendCtx is what attempts run on, and is deliberately not derived from ctx
+	// or its parent. Cancelling a send that has reached the upstream does not
+	// recall it; it only loses the answer, and the message goes out again.
+	// cutOff ends it for a caller that has waited long enough.
+	sendCtx context.Context
+	cutOff  context.CancelFunc
+	done    chan struct{} // closed when run returns
 
 	mu       sync.Mutex           // guards enqueue/eviction against the in-flight item
 	inFlight string               // spool file currently being delivered ("" when idle)
@@ -47,6 +57,7 @@ type adapterHolder struct{ a adapter.Adapter }
 
 func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Options, reg *Registry, log *dlog.Logger, m *metrics.Metrics) *worker {
 	ctx, cancel := context.WithCancel(parent)
+	sendCtx, cutOff := context.WithCancel(context.Background())
 	w := &worker{
 		channelID: ch.ID,
 		sp:        sp,
@@ -57,6 +68,8 @@ func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Option
 		wake:      make(chan struct{}, 1),
 		ctx:       ctx,
 		cancel:    cancel,
+		sendCtx:   sendCtx,
+		cutOff:    cutOff,
 		done:      make(chan struct{}),
 		stuck:     make(map[string]struct{}),
 		hold:      make(map[string]time.Time),
@@ -69,18 +82,49 @@ func (w *worker) setAdapter(a adapter.Adapter) {
 	w.adapter.Store(&adapterHolder{a: a})
 }
 
-// stop signals the worker to exit. It does not block; callers that need the
-// goroutine actually gone (before purging its spool, say) then wait().
+// stop signals the worker to exit once the send it is on, if any, has finished.
+// It does not block; callers that need the goroutine actually gone (before
+// purging its spool, say) then drain().
 func (w *worker) stop() { w.cancel() }
 
-// wait blocks until run has returned, or the timeout elapses.
-func (w *worker) wait(timeout time.Duration) {
-	t := time.NewTimer(timeout)
+// wait reports whether run returned before the deadline.
+func (w *worker) wait(deadline time.Time) bool {
+	t := time.NewTimer(time.Until(deadline))
 	defer t.Stop()
 	select {
 	case <-w.done:
+		return true
 	case <-t.C:
-		slog.Warn("outbox worker did not stop in time", "channel", w.channelID)
+	}
+	// Both can be ready once the deadline has passed, and a worker that is gone
+	// must not be reported as cut off.
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// drain waits for stopped workers to finish the send each is on. Whatever is
+// still going after grace is cut off, and its message stays spooled.
+func drain(ws []*worker, grace time.Duration) {
+	deadline := time.Now().Add(grace)
+	var late []*worker
+	for _, w := range ws {
+		if !w.wait(deadline) {
+			slog.Warn("send did not finish in time; cutting it off, its message stays queued", "channel", w.channelID)
+			w.cutOff()
+			late = append(late, w)
+		}
+	}
+	// Cutting off is only a request, and the caller is about to purge the spool
+	// or close the log under a worker that has not gone yet.
+	deadline = time.Now().Add(cutOffGrace)
+	for _, w := range late {
+		if !w.wait(deadline) {
+			slog.Warn("outbox worker did not stop in time", "channel", w.channelID)
+		}
 	}
 }
 
@@ -141,6 +185,7 @@ func (w *worker) enqueue(n notify.Notification, test bool) error {
 func (w *worker) run() {
 	defer close(w.done)
 	defer w.cancel()
+	defer w.cutOff()
 
 	for {
 		name, it, wait := w.next()
@@ -153,7 +198,7 @@ func (w *worker) run() {
 			}
 			continue
 		}
-		w.process(w.ctx, name, it)
+		w.process(name, it)
 		if w.ctx.Err() != nil {
 			return
 		}
@@ -244,7 +289,7 @@ func (w *worker) pruneHoldLocked(names []string) {
 	}
 }
 
-func (w *worker) process(ctx context.Context, name string, it *Item) {
+func (w *worker) process(name string, it *Item) {
 	defer func() {
 		w.mu.Lock()
 		w.inFlight = ""
@@ -259,7 +304,13 @@ func (w *worker) process(ctx context.Context, name string, it *Item) {
 		return
 	}
 
-	attemptCtx, cancel := context.WithTimeout(ctx, w.opts.AttemptTimeout)
+	// The attempt no longer ends with the worker, so this is what keeps a stopped
+	// one from starting another: next() can have picked an item just as stop()
+	// was called.
+	if w.ctx.Err() != nil {
+		return
+	}
+	attemptCtx, cancel := context.WithTimeout(w.sendCtx, w.opts.AttemptTimeout)
 	err := w.adapter.Load().a.Send(attemptCtx, it.Notification)
 	cancel()
 
@@ -280,9 +331,14 @@ func (w *worker) process(ctx context.Context, name string, it *Item) {
 	if !errors.As(err, &se) {
 		se = adapter.Retryable("%v", err)
 	}
-	// A cancelled attempt (shutdown / config reload) is not a verdict on the
-	// message: leave it spooled untouched for the next worker.
-	if ctx.Err() != nil {
+	// An attempt that was cut off is not a verdict on the message: leave it
+	// spooled untouched for the next worker. Its channel's spool may also have
+	// been purged by now, and rewriting the item would bring it back.
+	//
+	// Any other failure is a verdict even if the worker was stopped meanwhile.
+	// Persisting it is what stops the next worker from pressing on against an
+	// upstream that has just asked this one to wait.
+	if w.sendCtx.Err() != nil {
 		return
 	}
 

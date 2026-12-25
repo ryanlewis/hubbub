@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,92 @@ type fakeAdapter struct {
 	mu    sync.Mutex
 	calls []string // request ids in delivery order
 	fn    func(n notify.Notification) error
+}
+
+// heldAdapter keeps its first send open until release is closed, and gives up
+// when its context does, as the real adapters do. Later sends succeed at once.
+type heldAdapter struct {
+	fakeAdapter
+	started chan struct{}
+	release chan struct{}
+	verdict error
+}
+
+func newHeldAdapter(verdict error) *heldAdapter {
+	return &heldAdapter{started: make(chan struct{}), release: make(chan struct{}), verdict: verdict}
+}
+
+func (h *heldAdapter) Send(ctx context.Context, n notify.Notification) error {
+	h.mu.Lock()
+	h.calls = append(h.calls, n.RequestID)
+	first := len(h.calls) == 1
+	h.mu.Unlock()
+	if !first {
+		return nil
+	}
+	close(h.started)
+	select {
+	case <-h.release:
+		return h.verdict
+	case <-ctx.Done():
+		return adapter.Retryable("%v", ctx.Err())
+	}
+}
+
+func (h *heldAdapter) sent() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.calls...)
+}
+
+// startHeldSend returns once the send is inside the adapter, its spool file
+// still on disk.
+func startHeldSend(t *testing.T, e *Engine, h *heldAdapter, reqID string) {
+	t.Helper()
+	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: h}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Enqueue(note(reqID), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.started, "the send never started")
+}
+
+func async(fn func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	return done
+}
+
+func waitFor(t *testing.T, c <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func wantOutcomes(t *testing.T, dir, reqID string, want ...string) {
+	t.Helper()
+	var got []string
+	for _, r := range readLog(t, dir) {
+		if r.Kind == "terminal" && r.RequestID == reqID {
+			got = append(got, r.Outcome)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("%s settled as %q, want %q", reqID, got, want)
+	}
+}
+
+func queued(t *testing.T, dir, channel string) int {
+	t.Helper()
+	n, err := (&spool{dir: filepath.Join(dir, "spool", channel)}).count()
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func (f *fakeAdapter) Send(_ context.Context, n notify.Notification) error {
@@ -791,47 +878,30 @@ func TestDisabledChannelBacklogStillExpires(t *testing.T) {
 // A delivery that lands in the shutdown window has already unlinked its spool
 // file by the time it writes its terminal line. Exiting without waiting loses
 // that outcome from the log with nothing left on disk to re-settle at boot.
+//
+// The signal context is cancelled first, as main does: that alone must not reach
+// the attempt, whose upstream may already have the message.
 func TestShutdownWaitsForInFlightDelivery(t *testing.T) {
 	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir)
+	ctx, signalled := context.WithCancel(context.Background())
+	defer signalled()
+	e := NewEngine(ctx, testOpts(filepath.Join(dir, "spool")), NewRegistry(), testLogger(t, dir), metrics.New())
+	fa := newHeldAdapter(nil)
+	startHeldSend(t, e, fa, "r_late")
 
-	release := make(chan struct{})
-	started := make(chan struct{}, 1)
-	fa := &fakeAdapter{fn: func(notify.Notification) error {
-		started <- struct{}{}
-		<-release
-		return nil
-	}}
-	if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Enqueue(note("r_late"), "ch", false); err != nil {
-		t.Fatal(err)
-	}
-	<-started // inside Send, spool file still on disk
-
-	done := make(chan struct{})
-	go func() { defer close(done); e.Shutdown(2 * time.Second) }()
+	signalled()
+	done := async(func() { e.Shutdown(2 * time.Second) })
 	select {
 	case <-done:
 		t.Fatal("Shutdown returned while a delivery was still in flight")
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Shutdown never returned")
-	}
-	var settled bool
-	for _, r := range readLog(t, dir) {
-		if r.RequestID == "r_late" && r.Outcome == "ok" {
-			settled = true
-		}
-	}
-	if !settled {
-		t.Error("the delivery that landed in the shutdown window lost its terminal log line")
+	close(fa.release)
+	waitFor(t, done, "Shutdown never returned")
+	wantOutcomes(t, dir, "r_late", "ok")
+	if n := queued(t, dir, "ch"); n != 0 {
+		t.Errorf("%d messages still spooled: the next start would deliver it again", n)
 	}
 }
 
@@ -1014,4 +1084,159 @@ func TestEnqueueRacingAnEmptySetIsKept(t *testing.T) {
 	if got := outcomeOf(t, dir, "r_race"); got != "" {
 		t.Errorf("message settled as %q, want it still queued", got)
 	}
+}
+
+// Whatever stopped the worker, what the upstream said about the send it was on
+// is still what happened to the message.
+func TestVerdictAfterStopIsRecorded(t *testing.T) {
+	parked := []ChannelRuntime{{ID: "ch", Enabled: false}}
+	removed := []ChannelRuntime{{ID: "other", Enabled: false}}
+	stops := map[string]func(e *Engine){
+		"shutdown": func(e *Engine) { e.Shutdown(5 * time.Second) },
+		"disabled": func(e *Engine) { _ = e.SetChannels(parked) },
+		"removed":  func(e *Engine) { _ = e.SetChannels(removed) },
+	}
+	for name, tc := range map[string]struct {
+		verdict  error
+		outcome  string // "" when the message is to be tried again
+		earliest time.Duration
+	}{
+		"delivered":    {nil, "ok", 0},
+		"permanent":    {adapter.Permanent("bad topic"), "failed: bad topic", 0},
+		"retryable":    {adapter.Retryable("gateway 503"), "", 25 * time.Second},
+		"rate limited": {adapter.RateLimited(time.Now().Add(10*time.Minute), "slow down"), "", 9 * time.Minute},
+	} {
+		for how, stop := range stops {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				dir := t.TempDir()
+				e, _ := newTestEngine(t, dir)
+				fa := newHeldAdapter(tc.verdict)
+				startHeldSend(t, e, fa, "r_1")
+				done := async(func() { stop(e) })
+				time.Sleep(20 * time.Millisecond) // let the stop reach the worker
+				close(fa.release)
+				waitFor(t, done, "the stop never finished")
+
+				switch {
+				case tc.outcome != "":
+					wantOutcomes(t, dir, "r_1", tc.outcome)
+				case how == "removed":
+					// Nobody is left to try again, so the purge settles it.
+					wantOutcomes(t, dir, "r_1", "dropped: channel removed")
+				default:
+					wantOutcomes(t, dir, "r_1")
+					sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+					names, _ := sp.list()
+					if len(names) != 1 {
+						t.Fatalf("%d messages spooled, want the one to try again", len(names))
+					}
+					it, err := sp.load(names[0])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if it.Attempts != 1 || time.Until(it.NotBefore) < tc.earliest {
+						t.Errorf("attempts = %d, not before %v from now; the next worker would press on regardless", it.Attempts, time.Until(it.NotBefore))
+					}
+					return
+				}
+				if n := queued(t, dir, "ch"); n != 0 {
+					t.Errorf("%d messages still spooled after a terminal outcome", n)
+				}
+			})
+		}
+	}
+}
+
+// A send that outlasts the allowance is cut off with nothing learnt about it, so
+// the next start has to find the message exactly as it was.
+func TestShutdownCutsOffASendThatOutlastsIt(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(nil)
+	opts := testOpts("")
+	startHeldSend(t, e, fa, "r_hung")
+
+	start := time.Now()
+	waitFor(t, async(func() { e.Shutdown(50 * time.Millisecond) }), "Shutdown never returned")
+	if took := time.Since(start); took >= opts.AttemptTimeout {
+		t.Errorf("Shutdown took %v, so it waited for the attempt's own timeout", took)
+	}
+	wantOutcomes(t, dir, "r_hung")
+	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+	names, _ := sp.list()
+	if len(names) != 1 {
+		t.Fatalf("%d messages spooled, want the one that was cut off", len(names))
+	}
+	if it, err := sp.load(names[0]); err != nil || it.Attempts != 0 || it.NotBefore.After(time.Now()) {
+		t.Errorf("item = %+v, %v; want it untouched", it, err)
+	}
+}
+
+func TestNothingIsSentAfterShutdown(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(nil)
+	startHeldSend(t, e, fa, "r_first")
+	if err := e.Enqueue(note("r_waiting"), "ch", false); err != nil {
+		t.Fatal(err)
+	}
+	done := async(func() { e.Shutdown(5 * time.Second) })
+	time.Sleep(20 * time.Millisecond)
+	if err := e.Enqueue(note("r_during"), "ch", false); err != nil {
+		t.Errorf("a message arriving during shutdown was refused: %v", err)
+	}
+	close(fa.release)
+	waitFor(t, done, "Shutdown never returned")
+	if err := e.Enqueue(note("r_after"), "ch", false); err != nil {
+		t.Errorf("a message arriving after the drain was refused: %v", err)
+	}
+
+	time.Sleep(100 * time.Millisecond) // drain pace is 1ms
+	if got := fa.sent(); len(got) != 1 {
+		t.Errorf("sent %v, want nothing after r_first", got)
+	}
+	if n := queued(t, dir, "ch"); n != 3 {
+		t.Errorf("%d messages spooled for the next start, want 3", n)
+	}
+}
+
+// The signal can arrive while a reload is still waiting on a disabled channel's
+// last send. That worker has left the running set by then.
+func TestShutdownWaitsForASendOnADisabledChannel(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(nil)
+	startHeldSend(t, e, fa, "r_1")
+	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
+	time.Sleep(20 * time.Millisecond)
+
+	done := async(func() { e.Shutdown(5 * time.Second) })
+	select {
+	case <-done:
+		t.Fatal("Shutdown returned while the disabled channel was still sending")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(fa.release)
+	waitFor(t, done, "Shutdown never returned")
+	waitFor(t, reload, "SetChannels never returned")
+	wantOutcomes(t, dir, "r_1", "ok")
+}
+
+// The sweep of disabled channels would otherwise see the file of a send that is
+// still going out, find it past its TTL and report it dropped.
+func TestSweepLeavesASendThatIsFinishing(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	opts := testOpts(filepath.Join(dir, "spool"))
+	opts.TTL = 50 * time.Millisecond
+	e := NewEngine(ctx, opts, NewRegistry(), testLogger(t, dir), metrics.New())
+	fa := newHeldAdapter(nil)
+	startHeldSend(t, e, fa, "r_1")
+	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
+	time.Sleep(100 * time.Millisecond)
+	e.reapDisabled()
+	close(fa.release)
+	waitFor(t, reload, "SetChannels never returned")
+	wantOutcomes(t, dir, "r_1", "ok")
 }
