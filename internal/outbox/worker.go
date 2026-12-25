@@ -19,9 +19,11 @@ import (
 // Retry-After asked for.
 const rateLimitFloor = 30 * time.Second
 
-// cutOffGrace is how long a cut-off send gets to notice. The built-in adapters
-// give up as soon as their context ends.
-const cutOffGrace = time.Second
+// cutOffGrace is how long a cut-off send gets to return. ntfy and smtp give up as
+// soon as their context ends, but exec can wait another two seconds for a script's
+// output to close and then report success. An answer that comes after the worker is
+// disowned is not recorded, and the message is sent again.
+const cutOffGrace = 3 * time.Second
 
 // evictPerAlert bounds what one alert evicts, because its caller waits for it and
 // every eviction syncs a log line. More than one, or a backlog over a lowered cap

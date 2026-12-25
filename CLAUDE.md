@@ -121,9 +121,9 @@ spec follows.
    after that. A message whose file will not unlink is remembered (`stuck`) and
    never re-sent; unless it was delivered, it is settled when the file goes and
    not before.
-   Known limit: that memory ends with the worker. Disable a channel while such a
-   file is there, and a delivered message is sent again on re-enabling, or gets a
-   second line when it expires or the channel is removed.
+   Known limit: that memory ends when the worker does: on disable, removal or
+   restart. A delivered message may then be sent again or get a second line, and
+   a refused one cleared by hand before the channel runs again gets none.
 2. **Transient failures must not delete messages.** A spool file that won't
    *parse* is corrupt and is dropped with a log line; a file that won't *read*
    (EIO, fd exhaustion, permissions) stays queued. The same distinction governs

@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
 	"github.com/ryanlewis/hubbub/internal/notify"
@@ -421,6 +424,24 @@ func TestRetiringWorkerIsNotForgottenForItsPredecessor(t *testing.T) {
 	close(second.release)
 	waitFor(t, secondStopped, "the second worker never finished")
 	wantOutcomes(t, dir, "r_1", "ok")
+}
+
+// A script that is done can keep the exec adapter waiting for a child it left
+// behind. A send cut off just then can still report success, and has to be in time
+// to be recorded, or the message goes out again.
+func TestCutOffOutlastsTheSlowestAdapter(t *testing.T) {
+	a, err := adapter.New("exec", "ch", func(v any) error {
+		_, err := toml.Decode("command = \"/bin/sh\"\nargs = [\"-c\", \"sleep 5 & exit 0\"]", v)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_ = a.Send(context.Background(), note("r_1"))
+	if d := time.Since(start); d >= cutOffGrace {
+		t.Errorf("answered %v after the script was done, cutOffGrace is %v", d, cutOffGrace)
+	}
 }
 
 // Clearing the file away by hand settles nothing, and the upstream has answered.
