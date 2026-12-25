@@ -573,6 +573,12 @@ func (w *worker) process(name string, it *Item) {
 
 	default: // retryable
 		it.Attempts++
+		// Once per message: in an outage every one of them is tried every few minutes.
+		if !it.ReasonLogged {
+			it.ReasonLogged = true
+			slog.Warn("send failed; trying again until it expires", "channel", w.channelID,
+				"requestId", it.Notification.RequestID, "reason", oneLine(se.Reason))
+		}
 		it.NotBefore = time.Now().Add(backoff(it.Attempts))
 		it.ParkedUntil = time.Time{}
 		w.reschedule(name, it)

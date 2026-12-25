@@ -33,9 +33,12 @@ type Item struct {
 	ParkedUntil time.Time `json:"parkedUntil,omitzero"`
 	// Refusals is how many attempts met a rate limit. More than one costs the
 	// message its place in the queue; see next. Attempts counts every failure.
-	Refusals   int       `json:"refusals,omitempty"`
-	EnqueuedAt time.Time `json:"enqueuedAt"`
-	Test       bool      `json:"test,omitempty"`
+	Refusals int `json:"refusals,omitempty"`
+	// ReasonLogged is set once the service log says why the message is retried. Rate
+	// limits do not count, they have lines of their own.
+	ReasonLogged bool      `json:"reasonLogged,omitempty"`
+	EnqueuedAt   time.Time `json:"enqueuedAt"`
+	Test         bool      `json:"test,omitempty"`
 }
 
 // Filenames sort lexicographically into delivery order:
