@@ -210,7 +210,7 @@ full there: `/etc/hubbub/keys.toml`, `/var/lib/hubbub/spool`.
 | `response_window` | `2.5s` | How long a request waits on delivery outcomes |
 | `queue_ttl` | `6h` | How long an undeliverable message stays queued before it's dropped |
 | `spool_cap_per_channel` | `100` | Pending messages per channel; over cap, the oldest is evicted. After you lower it, a longer backlog shrinks as new alerts arrive |
-| `drain_pace` | `2s` | Gap between sends when draining a backlog |
+| `drain_pace` | `2s` | Gap between sends when draining a backlog. Alerts that expire are dropped no faster than that, and hold up no sends |
 | `attempt_timeout` | `10s` | Per-attempt timeout handed to the adapter. An email that has been handed over gets up to 60 s more for the mail server to confirm it, and the channel's queue waits meanwhile: a server that takes 40 s for each lets about 85 emails an hour through. If alerts keep coming faster than that, the backlog grows to `spool_cap_per_channel` and the oldest are dropped |
 | `[heartbeat]` | *(absent)* | Dead-man's-switch ping target. Any provider works. Absent logs a startup warning — it is the only thing that notices a dead process, VM or outbound path |
 | `heartbeat.interval` | `60s` | Time between pings |
