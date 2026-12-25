@@ -102,6 +102,11 @@ spec follows.
   `<class>-<enqueue-nanos>-<requestID>.json`, so lexicographic sort *is*
   delivery order (class `0` = test sends jump the queue). Atomic rename is the
   transaction; `claim()` decides which of two racing settlers owns the item.
+- A `hold` ends when its own length has been measured out or when the clock
+  passes its date, whichever is first. So setting the clock back never stretches
+  it; setting it forward, or a suspend, can cut a `Retry-After` short, on purpose:
+  an early try costs a refusal, a late one can cost the alert. Make one with
+  `newHold` only, and store the time it was set with any date kept on disk.
 - `enqueue` writes first and evicts second, so a failed write drops nothing.
   One alert evicts at most `evictPerAlert`, since its caller is waiting.
 - Retry classification lives in the adapter, not the worker: adapters return

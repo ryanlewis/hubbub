@@ -55,12 +55,12 @@ type worker struct {
 	cutOff  context.CancelFunc
 	done    chan struct{} // closed when run returns
 
-	mu       sync.Mutex           // guards enqueue/eviction against the in-flight item
-	inFlight string               // spool file currently being delivered ("" when idle)
-	stuck    map[string]verdict   // decided but un-removable: never re-send
-	hold     map[string]time.Time // authoritative not-before, in case the rewrite didn't land
-	missing  bool                 // the spool directory is gone, and that is logged
-	disowned bool                 // the messages are someone else's now; see disown
+	mu       sync.Mutex         // guards enqueue/eviction against the in-flight item
+	inFlight string             // spool file currently being delivered ("" when idle)
+	stuck    map[string]verdict // decided but un-removable: never re-send
+	hold     map[string]hold    // what each tried message is waiting for
+	missing  bool               // the spool directory is gone, and that is logged
+	disowned bool               // the messages are someone else's now; see disown
 }
 
 // verdict is the outcome of a message whose file would not unlink.
@@ -89,7 +89,7 @@ func newWorker(parent context.Context, ch ChannelRuntime, sp *spool, opts Option
 		cutOff:    cutOff,
 		done:      make(chan struct{}),
 		stuck:     make(map[string]verdict),
-		hold:      make(map[string]time.Time),
+		hold:      make(map[string]hold),
 	}
 	w.adapter.Store(&adapterHolder{a: ch.Adapter})
 	return w
@@ -301,22 +301,51 @@ func (w *worker) next() (string, *Item, time.Duration) {
 			slog.Error("spool item unreadable; leaving queued", "channel", w.channelID, "file", name, "err", err)
 			continue
 		}
-		// w.hold wins where it's later: if the rewrite that persisted a backoff
-		// failed, the file on disk still carries a not-before in the past.
-		notBefore := it.NotBefore
-		if h, held := w.hold[name]; held && h.After(notBefore) {
-			notBefore = h
+		// w.hold wins: the rewrite that persisted a backoff may have failed, and
+		// the clock may have been set back since. The dates on disk are for what
+		// an earlier run left, and only if it was tried. A message that never was
+		// has nothing to wait for, whatever the clock said when it came in.
+		h, held := w.hold[name]
+		if !held && it.Attempts > 0 {
+			h = newHold(it.NotBefore, it.AttemptedAt)
+			w.hold[name] = h
 		}
-		if notBefore.After(now) {
-			if d := time.Until(notBefore); d < wait {
-				wait = d
-			}
+		if left := h.left(now); left > 0 {
+			wait = min(wait, left)
 			continue
 		}
 		w.inFlight = name
 		return name, it, 0
 	}
 	return "", nil, wait
+}
+
+// hold is a wait, over when it has been measured out or when the clock passes its
+// date, whichever comes first. Only measuring would stretch it by any time the
+// machine was suspended, or by a wrong clock being put right after the start; only
+// the date, by as much as the clock is set back. Being early costs one more
+// refusal, being late can cost an alert its queue_ttl. The zero hold is over.
+//
+// Always made by newHold: a time that has been through JSON, UTC or a TTL has no
+// monotonic reading any more, and measures nothing.
+type hold struct {
+	until time.Time // measured
+	clock time.Time // the date
+}
+
+// newHold is a hold until notBefore, given what the clock said when that was set.
+// If that was in an earlier run the clock can have been set back since, but no
+// more than the whole hold is left.
+func newHold(notBefore, set time.Time) hold {
+	now := time.Now()
+	return hold{
+		until: now.Add(min(notBefore.Sub(now), notBefore.Sub(set))),
+		clock: notBefore.Round(0),
+	}
+}
+
+func (h hold) left(now time.Time) time.Duration {
+	return min(h.until.Sub(now), h.clock.Sub(now))
 }
 
 // settleStuckLocked retries the removal of messages that are decided but whose
@@ -448,8 +477,9 @@ func (w *worker) reschedule(name string, it *Item) {
 	if deadline := it.EnqueuedAt.Add(w.opts.TTL); it.NotBefore.After(deadline) {
 		it.NotBefore = deadline
 	}
+	it.AttemptedAt = time.Now()
 	w.mu.Lock()
-	w.hold[name] = it.NotBefore
+	w.hold[name] = newHold(it.NotBefore, it.AttemptedAt)
 	w.mu.Unlock()
 	switch err := w.sp.rewrite(name, it); {
 	case os.IsNotExist(err):
