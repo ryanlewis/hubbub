@@ -191,14 +191,12 @@ func TestProtectHandsOnTheIdentityItVerified(t *testing.T) {
 	sock := fakeTailscaled(t, map[string]string{
 		"100.65.0.1:51000": `{"UserProfile":{"ID":42,"LoginName":"Ops@GitHub"}}`,
 	})
-	tailscaleReq := tsRequest("100.65.0.1:51000")
-	exeDevReq := req(map[string]string{headerEmail: "Ops@GitHub", headerUserID: "42"})
 	for name, tc := range map[string]struct {
 		p Provider
 		r *http.Request
 	}{
-		"tailscale": {newTailscale(sock), tailscaleReq},
-		"exe-dev":   {exeDev{}, exeDevReq},
+		"tailscale": {newTailscale(sock), tsRequest("100.65.0.1:51000")},
+		"exe-dev":   {exeDev{}, req(map[string]string{headerEmail: "Ops@GitHub", headerUserID: "42"})},
 	} {
 		g, err := NewGuard(tc.p, []string{"ops@github"})
 		if err != nil {
