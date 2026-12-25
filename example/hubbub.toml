@@ -23,7 +23,7 @@ queue_ttl = "6h"
 spool_dir = "example/spool"
 spool_cap_per_channel = 100
 drain_pace = "2s"        # gap between sends when draining a backlog
-attempt_timeout = "10s"  # per-attempt timeout handed to the adapter
+attempt_timeout = "10s"  # per-attempt timeout; email gets up to 60s more to be confirmed
 
 delivery_log = "example/delivery.log"
 keys_file = "example/keys.toml"

@@ -538,7 +538,7 @@ func (w *worker) process(name string, it *Item) {
 		return
 	}
 	attemptCtx, cancel := context.WithTimeout(w.sendCtx, w.opts.AttemptTimeout)
-	se := w.send(attemptCtx, it.Notification)
+	se := w.send(adapter.WithFinalWait(attemptCtx, w.sendCtx), it.Notification)
 	cancel()
 
 	if se == nil {

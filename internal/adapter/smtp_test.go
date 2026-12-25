@@ -48,7 +48,11 @@ type smtpScript struct {
 	// THEN with smtpDrop closes the connection once the message is accepted.
 	replies map[string]string
 	noTLS   bool // don't advertise STARTTLS, to test the downgrade refusal
-	hang    bool // accept and never speak, to test the attempt timeout
+	// implicit speaks TLS from the first byte.
+	implicit bool
+	hang     bool // accept and never speak, to test the attempt timeout
+	// verdict holds the answer to the message back until it is closed.
+	verdict chan struct{}
 }
 
 type fakeSMTP struct {
@@ -128,6 +132,10 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 		return
 	}
 
+	upgraded := s.script.implicit
+	if upgraded {
+		conn = tls.Server(conn, s.tlsConf)
+	}
 	br := bufio.NewReader(conn)
 	bw := bufio.NewWriter(conn)
 	say := func(format string, a ...any) {
@@ -141,8 +149,6 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 		fmt.Fprintf(bw, format+"\r\n", a...)
 		bw.Flush()
 	}
-	upgraded := false
-
 	say("220 fake.test ESMTP hubbub-test")
 	for {
 		line, err := br.ReadString('\n')
@@ -232,6 +238,13 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			s.mu.Lock()
 			s.data = body.String()
 			s.mu.Unlock()
+			if s.script.verdict != nil {
+				select {
+				case <-s.script.verdict:
+				case <-s.done:
+					return
+				}
+			}
 			if reply, ok := s.script.replies["BODY"]; ok {
 				say("%s", reply)
 				continue
