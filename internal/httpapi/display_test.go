@@ -177,6 +177,17 @@ func TestConfirmationMarksANewCredential(t *testing.T) {
 	}
 }
 
+// A line can be public in one version and part of a credential in the other. A
+// note that reads like the mark on a new value is neither.
+func TestUnchangedLinesInAConfirmation(t *testing.T) {
+	s, _, chansPath := adminServer(t)
+	writeFile(t, chansPath, parkedHead+"from_name = \"\"\"\nshared-line\nand more\n\"\"\"\nhost = \"h\" # port 25 (new value)\n")
+	d := diffText(t, saveSettings(t, s, "x", "type = \"smtp\"\nenabled = false\npassword = \"\"\"\nshared-line\n\"\"\"\nhost = \"h\" # port 25 (new value)\n", false))
+	if strings.Contains(d, "shared-line") || !strings.Contains(d, "\n  host = \"h\" # port 25 (new value)") {
+		t.Errorf("shows:\n%s", d)
+	}
+}
+
 // The parser accepts this block and drops a value from it, so what the file
 // holds there cannot be confirmed. It stays off the page, and everything else
 // still works.
@@ -278,6 +289,9 @@ channels = [
 # channels = [
 
 # "nh_lone_key_0123456789abc",
+# key = "nh_note_key_0123456789abc" revoked in May
+# recent = "me", key = "nh_both_key_0123456789abc"
+# old key = 'nh_open_key_0123456789abc
 
 [cron]
 key = "nh_cron_key_0123456789abc"
@@ -328,7 +342,7 @@ func TestCredentialsBesideTheirSettingStayHidden(t *testing.T) {
 			}
 		}
 	}
-	keyLines := []string{`# "nh_past_ke…",`, `# after "nh_gone_ke…"`, `# "email",`, `#   "nh_tokn_on…", # phone`, `# "nh_lone_ke…",`}
+	keyLines := []string{`# "nh_past_ke…",`, `# after "nh_gone_ke…"`, `# "email",`, `#   "nh_tokn_on…", # phone`, `# "nh_lone_ke…",`, `# key = "nh_note_ke…" revoked in May`}
 	check("revoke", adminPost(t, s, "/admin/callers/dev/revoke", adminEmail, url.Values{"etag": {k}, "prefix": {"nh_next_ke…"}}), keyLines...)
 	check("delete caller", adminPost(t, s, "/admin/callers/cron/delete", adminEmail, url.Values{"etag": {k}}), keyLines...)
 	check("delete channel", deleteChannel(t, s, "y"), `username = "••••••••"`, `# username = "••••••••"`, `# enabled = true`, `#   "kept@b.c"`, `host = "mail.example"`)

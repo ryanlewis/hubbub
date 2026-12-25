@@ -768,7 +768,8 @@ Notes on how it treats your files, since they hold every credential you have:
 - **Credentials render masked** in the settings editor; leave the mask alone to
   keep the value on disk. That holds if you add a comment beside it, move the
   line or comment it out. A save is refused, with the setting or line named, if
-  a mask was altered or it is not clear which value it stands for.
+  a mask was altered or it is not clear which value it stands for. A block whose
+  comments make that unclear from the start is not offered for editing.
 - **A value on disk reaches the browser only if its setting is known to be
   public.** That goes by name, and is the same in the editor, in the confirmation
   before a change and in errors: `host`, `topic` or `channels` is shown, and a
@@ -779,8 +780,11 @@ Notes on how it treats your files, since they hold every credential you have:
   - A credential inside a public setting, such as a password in `server` or
     `args`, is not recognised.
   - A setting or a list entry commented out on a line of its own is masked as if
-    it were live, and so is quoted text in a comment inside a masked list. Other
-    comments are shown as written.
+    it were live, and so is quoted text in a comment inside a masked list. If a
+    commented-out setting is not valid TOML, say for a note after its value,
+    everything quoted on the line is masked, whatever the setting. Other
+    comments are shown as written, and that includes one after a live setting:
+    in `password = "new" # was "old"`, `old` is shown.
   - A new value you type comes back once, in the confirmation form that applies
     it.
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the

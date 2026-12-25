@@ -3,8 +3,10 @@ package tomledit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -887,5 +889,24 @@ func TestUnchangedValuesCompareEqual(t *testing.T) {
 		if err := VerifyNeighbours(before, after, "b"); err == nil {
 			t.Errorf("x = %s became %s unnoticed", c[0], c[1])
 		}
+	}
+}
+
+// What a comment belongs to decides whether it can be a setting commented out:
+// only one with a line of its own can.
+func TestTokensPlaceComments(t *testing.T) {
+	tokens, err := Tokens([]byte("[x] # header\n# own\na = 1 # beside\nb = [ # in\n  2, # in\n] # beside\n# own\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, tok := range tokens {
+		if tok.Comment {
+			got = append(got, fmt.Sprint(tok.Path, tok.Inside, tok.Table))
+		}
+	}
+	want := []string{"[x] false []", "[] false [x]", "[x a] false []", "[x b] true []", "[x b] true []", "[x b] false []", "[] false [x]"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }

@@ -357,7 +357,24 @@ func maskSecrets(body []byte) ([]byte, error) {
 			masks = append(masks, v)
 		}
 	}
-	return putValues(body, masks), nil
+	page := putValues(body, masks)
+	// What comes back is matched up with what is on disk by reading the page
+	// again, so a page that reads as something else is not offered.
+	again, err := settingValues(page, channelSettings, 0)
+	if err != nil {
+		return nil, err
+	}
+	return page, sameValues(values, again)
+}
+
+// sameValues checks that a page lists the values it was made from, in order.
+func sameValues(values, page []settingValue) error {
+	if !slices.EqualFunc(values, page, func(v, p settingValue) bool {
+		return v.name == p.name && v.parked == p.parked && (!v.secret || p.text == maskedValue)
+	}) {
+		return errors.New("a comment in this block reads differently once its values are hidden — edit the file by hand")
+	}
+	return nil
 }
 
 // settingValue is one value in a block's settings, as written.
@@ -421,11 +438,6 @@ func settingValues(body []byte, fs fileSettings, skip int) ([]settingValue, erro
 			count(t.Path, one["v"], 1)
 		}
 	}
-	for name, left := range differ {
-		if _, seen := first[name]; !seen && len(left) > 0 {
-			return nil, fmt.Errorf("%s was not found", name)
-		}
-	}
 
 	var out []settingValue
 	list, end := "", 0 // see parkedValues; it reaches no further than the next line
@@ -456,7 +468,7 @@ func settingValues(body []byte, fs fileSettings, skip int) ([]settingValue, erro
 		from, to := t.Start, t.End
 		switch {
 		case t.Inside && fs.hides(name, nil):
-			values = quotedValues(raw, strings.ToLower(strings.Join(name, ".")))
+			values = quotedValues(raw, 0, strings.ToLower(strings.Join(name, ".")))
 			from, to = first[path[0]], last[path[0]]
 		case t.Path == nil:
 			values, list = parkedValues(raw, list, fs)
@@ -501,7 +513,11 @@ func eachValue(path []string, v any, f func(path []string, v any)) {
 // what it is an entry of.
 const strayEntry = "a commented-out entry"
 
-var quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'[^']*'`)
+var (
+	quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'[^']*'`)
+	// assigned is a comment up to its first `=` that is not in quotes.
+	assigned = regexp.MustCompile(`^(?:"[^"]*"|'[^']*'|[^"'=#])*=`)
+)
 
 // parkedValues reads a comment on a line of its own as a commented-out setting,
 // or as one line of a list that was commented out over several. It returns none
@@ -516,31 +532,66 @@ func parkedValues(comment, list string, fs fileSettings) (values []settingValue,
 		}
 		return values, ""
 	}
+	name := assigned.FindString(text)
+	text = text[len(name):]
 	rest, _, _ := strings.Cut(quotedText.ReplaceAllString(text, ""), "#")
-	if name, after, ok := strings.Cut(rest, "="); ok {
-		list, rest = strings.ToLower(strings.TrimSpace(name)), after
-	}
-	if strings.Trim(rest, " \t,[]") != "" {
-		return nil, ""
+	entries := strings.Trim(rest, " \t,[]") == ""
+	if name == "" {
+		if !entries {
+			return nil, ""
+		}
+		if list = cmp.Or(list, strayEntry); fs.hides([]string{list}, nil) {
+			values = quotedValues(comment, 0, list)
+		}
+	} else {
+		// It starts like a setting and is not one, for a note after it or an
+		// escape TOML does not have. Whatever is quoted is hidden.
+		value := strings.TrimSpace(text)
+		if len(strings.Fields(strings.Trim(name, "="))) > 1 && (value == "" || !strings.Contains(`"'[{`, value[:1])) {
+			return nil, "" // "if x = 1 it's"
+		}
+		list = strings.ToLower(strings.Trim(name, " \t=\"'"))
+		if !entries || !strings.Contains(rest, "[") {
+			return quotedStretch(comment, len(comment)-len(text), list), ""
+		}
+		values = quotedValues(comment, len(comment)-len(text), list)
 	}
 	if !strings.Contains(rest, "]") {
 		open = list
 	}
-	if list = cmp.Or(list, strayEntry); fs.hides([]string{list}, nil) {
-		values = quotedValues(comment, list)
-	}
 	return values, open
 }
 
-// quotedValues lists the quoted strings in a comment as credentials.
-func quotedValues(comment, name string) []settingValue {
+// quotedValues lists the quoted strings in a comment, from an offset on, as
+// credentials.
+func quotedValues(comment string, from int, name string) []settingValue {
 	var out []settingValue
-	for _, at := range quotedText.FindAllStringIndex(comment, -1) {
-		if raw := comment[at[0]:at[1]]; len(raw) > 2 {
-			out = append(out, settingValue{start: at[0], end: at[1], name: name, raw: raw, text: raw[1 : len(raw)-1], secret: true})
+	for _, at := range quotedText.FindAllStringIndex(comment[from:], -1) {
+		if raw := comment[from+at[0] : from+at[1]]; len(raw) > 2 {
+			out = append(out, settingValue{start: from + at[0], end: from + at[1], name: name, raw: raw, text: raw[1 : len(raw)-1], secret: true})
 		}
 	}
 	return out
+}
+
+// quotedStretch makes one credential of all there is from the first quote to
+// the last, or to the end if one is not closed. Where the strings in between
+// begin and end is a guess, and it would be another one once they are masked.
+func quotedStretch(comment string, from int, name string) []settingValue {
+	const quotes = `"'`
+	start, end := strings.IndexAny(comment[from:], quotes), strings.LastIndexAny(comment, quotes)+1
+	if start < 0 {
+		return nil
+	}
+	start += from
+	if strings.Count(comment[start:], `"`)%2 != 0 || strings.Count(comment[start:], "'")%2 != 0 {
+		end = len(comment)
+	}
+	raw := comment[start:end]
+	if strings.Trim(raw, quotes) == "" {
+		return nil
+	}
+	return []settingValue{{start: start, end: end, name: name, raw: raw, text: strings.Trim(raw, quotes), secret: true}}
 }
 
 // hideRepeats hides a public value that repeats a hidden one from the same
@@ -576,7 +627,8 @@ func (fs fileSettings) onScreen(v settingValue) string {
 	lines := strings.Count(v.raw, "\n")
 	// Anything short enough that a prefix would give most of it away is masked;
 	// a 16-byte key is a poor key, but it is still a live one.
-	if fs.keyPrefix && lines == 0 && len(v.text) > keyPrefixLen*2 {
+	// So is a stretch with quotes in it, which may start with a short one.
+	if fs.keyPrefix && lines == 0 && len(v.text) > keyPrefixLen*2 && !strings.ContainsAny(v.text, `"'`) {
 		return tomlString(prefixOf(v.text))
 	}
 	mask := maskedValue
@@ -602,26 +654,6 @@ func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []co
 	// What one version hides stays hidden where the other only repeats it.
 	hideRepeats(has, had)
 	hideRepeats(had, has)
-	// A live value is new where there are more of it than before: a list with
-	// one entry made the same as another holds nothing that was not there. A
-	// commented-out one is new only if it was nowhere, live or not.
-	key := func(v settingValue) string { return fmt.Sprintf("%q", []string{v.block, v.name, v.text}) }
-	there, gained := map[string]bool{}, map[string]int{}
-	for _, v := range had {
-		there[key(v)] = true
-		if !v.parked {
-			gained[key(v)]--
-		}
-	}
-	for _, v := range has {
-		if !v.parked {
-			gained[key(v)]++
-		}
-	}
-	for i, v := range has {
-		has[i].isNew = v.parked && !there[key(v)] || !v.parked && gained[key(v)] > 0
-	}
-
 	masked := func(src []byte, values []settingValue, err error) []string {
 		var masks []settingValue
 		hidden := map[int]bool{}
@@ -644,22 +676,46 @@ func maskDiff(d []confedit.DiffLine, before, after []byte, fs fileSettings) []co
 		}
 		return lines
 	}
-	b, a := masked(before, had, errBefore), masked(after, has, errAfter)
+	b, unmarked := masked(before, had, errBefore), masked(after, has, errAfter)
+
+	// A live value is new where there are more of it than before: a list with
+	// one entry made the same as another holds nothing that was not there. A
+	// commented-out one is new only if it was nowhere, live or not.
+	key := func(v settingValue) string { return fmt.Sprintf("%q", []string{v.block, v.name, v.text}) }
+	there, gained := map[string]bool{}, map[string]int{}
+	for _, v := range had {
+		there[key(v)] = true
+		if !v.parked {
+			gained[key(v)]--
+		}
+	}
+	for _, v := range has {
+		if !v.parked {
+			gained[key(v)]++
+		}
+	}
+	for i, v := range has {
+		has[i].isNew = v.parked && !there[key(v)] || !v.parked && gained[key(v)] > 0
+	}
+	a := masked(after, has, errAfter)
 
 	out := make([]confedit.DiffLine, len(d))
+	n := 0 // lines of after so far
 	for i, l := range d {
 		switch l.Op {
 		case confedit.Del:
 			l.Text, b = b[0], b[1:]
 		case confedit.Add:
-			l.Text, a = a[0], a[1:]
+			l.Text = a[n]
+			n++
 		case confedit.Same:
 			l.Text = b[0]
 			// A line can be part of a credential in one file and not the other.
-			if strings.ReplaceAll(a[0], newValue, "") != l.Text {
+			if unmarked[n] != l.Text {
 				l.Text = maskedValue
 			}
-			b, a = b[1:], a[1:]
+			b = b[1:]
+			n++
 		}
 		out[i] = l
 	}
@@ -681,6 +737,9 @@ func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
 	}
 	shown, err := settingValues(page, channelSettings, 0)
 	if err != nil {
+		return nil, err
+	}
+	if err := sameValues(onDisk, shown); err != nil {
 		return nil, err
 	}
 	values, err := settingValues(submitted, channelSettings, 0)
@@ -744,7 +803,53 @@ func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
 			masks[i].raw = tomlString(v.text) // a comment is one line
 		}
 	}
-	return putValues(submitted, masks), nil
+	out := putValues(submitted, masks)
+	return out, checkKept(submitted, out, original)
+}
+
+// checkKept is a last look at a restored block, by the parser alone and not by
+// how the masks were matched up: a live setting submitted as a mask has to come
+// out as a value that was on disk under its name, and several in their order.
+// The name may be in a comment only if it was not live, for one uncommented.
+func checkKept(submitted, result, original []byte) error {
+	read := func(src string, into map[string][]string) error {
+		var doc map[string]any
+		_, err := toml.Decode(src, &doc)
+		eachValue(nil, doc, func(path []string, v any) {
+			name := strings.ToLower(strings.Join(path, "."))
+			into[name] = append(into[name], fmt.Sprintf("%T %v", v, v))
+		})
+		return err
+	}
+	sent, saved, live, parked := map[string][]string{}, map[string][]string{}, map[string][]string{}, map[string][]string{}
+	if err := errors.Join(read(string(submitted), sent), read(string(result), saved), read(string(original), live)); err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(original), "\n") {
+		if l = strings.TrimSpace(l); strings.HasPrefix(l, "#") {
+			_ = read(strings.TrimLeft(l, "# \t"), parked) // most are prose
+		}
+	}
+	for name, values := range sent {
+		onDisk := live[name]
+		if len(onDisk) == 0 {
+			onDisk = parked[name]
+		}
+		for i, v := range values {
+			if v != "string "+maskedValue {
+				continue
+			}
+			at := -1
+			if i < len(saved[name]) {
+				at = slices.Index(onDisk, saved[name][i])
+			}
+			if at < 0 {
+				return fmt.Errorf("%s would not keep the value on disk — type it in full, or edit the file by hand", name)
+			}
+			onDisk = onDisk[at+1:]
+		}
+	}
+	return nil
 }
 
 // blankOut returns body with nothing where each of these values is.

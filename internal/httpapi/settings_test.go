@@ -68,6 +68,8 @@ func TestSavingKeepsMaskedCredentials(t *testing.T) {
 		{"beside a list left alone", "tokens = [\"t0ken-one\", \"t0ken-two\"] # a, b\n", "host = \"h\"\ntokens = [\"••••••••\", \"••••••••\"] # a, b\n", "host = \"h\"\ntokens = [\"t0ken-one\", \"t0ken-two\"] # a, b\n"},
 		{"a list with one hidden value", "tokens = [\"t0ken-one\", true]\n", "tokens = [true, \"••••••••\"]\n", "tokens = [true, \"t0ken-one\"]\n"},
 		{"commented out", "password = \"pa55-word\"\n", "# password = \"••••••••\"  # parked\n", "# password = \"pa55-word\"  # parked\n"},
+		{"commented out with a note after it", "password = \"pa55-word\"\n", "# password = \"••••••••\" for now\n", "# password = \"pa55-word\" for now\n"},
+		{"beside a commented-out one with a note", "# password = \"pa55-word\" for now\nhost = \"h\"\n", "# password = \"••••••••\" for now\nhost = \"new\"\n", "# password = \"pa55-word\" for now\nhost = \"new\"\n"},
 		{"commented out and replaced", "password = \"pa55-word\"\n", "#password = \"••••••••\"\npassword = \"new-one\"\n", "#password = \"pa55-word\"\npassword = \"new-one\"\n"},
 		{"commented out from several lines", "password = '''\npa\"55\nword'''\n", "# password = \"••••••••\"\n", `# password = "pa\"55\nword"` + "\n"},
 		{"uncommented", "#  password = \"pa55-word\"\n", "password = \"••••••••\"\n", "password = \"pa55-word\"\n"},
@@ -131,7 +133,6 @@ func TestSavingRefusesAMaskItCannotPlace(t *testing.T) {
 		{"swapped with a commented-out one", "password = \"pa55-word\"\n# password = \"old-word\"\n", "# password = \"••••••••\"\npassword = \"••••••••\"\n", "password: it is not clear"},
 		{"one of the two deleted", "password = \"pa55-word\"\n# password = \"old-word\"\n", "password = \"••••••••\"\n", "password: it is not clear"},
 		{"kept and commented out", "password = \"pa55-word\"\n", "password = \"••••••••\"\n# password = \"••••••••\"\n", "password: it is not clear"},
-		{"commented out with more after it", "password = \"pa55-word\"\n", "# password = \"••••••••\" for now\n", "line 3 "},
 		{"commented out without its quotes", "password = \"pa55-word\"\n", "# password = ••••••••\n", "line 3 "},
 		{"commented out and altered", "password = \"pa55-word\"\n", "# password = •••••••\n", "line 3 "},
 		{"commented out as a note", "password = \"pa55-word\"\n", "# password: \"••••••••\"\n", "line 3 "},
@@ -222,6 +223,29 @@ func (g *configGen) quoted() string {
 	return g.pick(`"`+a+`"`, "'"+a+"'")
 }
 
+// oddComment is a setting commented out in a way that is not TOML any more, if
+// it ever was.
+func (g *configGen) oddComment(name string) string {
+	a, b := g.word(22), g.word(22)
+	g.secrets = append(g.secrets, a, b)
+	return g.pick(
+		name+` = "\$`+a+`" # don't use, it's old`,
+		name+` = "\$`+a+`" # don't use`,
+		name+` = "\$`+a+`" # was "`+b+`"`,
+		`"`+name+`" = "\$`+a+`"`,
+		name+` = "`+a+`" revoked in May`,
+		name+` = "`+a,
+		name+` = '`+a,
+		name+` = "\`+a+`" "`+b,
+		name+` = "x", password = "`+a+`"`,
+		name+` = { user = "x", password = '`+a+`' },`,
+		name+` = ["\$`+a+`", "`+b+`"] # it's "gone"`,
+		`old `+name+` = "`+a+`"`,
+		// Below prose, so that it is not an entry of a list that is public.
+		"spare\n# "+`"\$`+a+`", '`+b+`'`,
+	)
+}
+
 // mixed is an element of a list that is not all strings.
 func (g *configGen) mixed() string {
 	return g.pick("42", "true", `""`, "[]", g.secret())
@@ -265,6 +289,9 @@ func (g *configGen) block(id string, pairs [][2]string) (top, table string) {
 				b.WriteString(g.pick("", "# "+p[0]+" = [\n#  "+g.quoted()+",\n# "+g.quoted()+"]\n", "# "+g.quoted()+", # spare\n"))
 			}
 			b.WriteString(g.pick("# ", "#", "## ") + p[0] + " = " + g.pick(`"`+old+`"`, `"••••••••"`, "••••••••", "[", `["a", "b"]`) + "\n")
+		}
+		if g.IntN(4) == 0 {
+			b.WriteString("# " + g.oddComment(p[0]) + "\n")
 		}
 		b.WriteString(g.name(p[0]) + g.pick(" = ", "=", "\t=  ") + p[1] + g.pick("", "  # why", "\t") + "\n" + g.pick("", "", "\n"))
 	}
@@ -350,6 +377,78 @@ func TestSavingUnchangedSettingsChangesNothing(t *testing.T) {
 	// The property says nothing about a spelling that was never written.
 	if want := 15; len(shapes) != want || editable < files {
 		t.Errorf("%d shapes (want %d), %d blocks edited in %d files: %v", len(shapes), want, editable, files, slices.Sorted(maps.Keys(shapes)))
+	}
+}
+
+// However odd the comments around it, a credential that is left alone is the
+// one on disk after another setting changes.
+func TestSavingBesideAnOddComment(t *testing.T) {
+	for _, comment := range []string{
+		`# api_key = "pa\$\$word" # don't use, it's old`,
+		`# password = "C:\pw" # was "old"`,
+		`# "password" = "C:\pw"`,
+		`# password = "never closed`,
+		`# password = "hunter2" (expired March)`,
+		`# auth = { user = "u", password = "hunter2" },`,
+		`# auth = { user = "\$u", password = "hunter2" }`,
+		`# tokens = ["\$a", "b"] # was "c"`,
+	} {
+		s, _, chansPath := adminServer(t)
+		file := parkedHead + "host = \"h\"\n" + comment + "\npassword = \"live-word\"\n"
+		writeFile(t, chansPath, file)
+		body, ok := openEditor(t, s, "x")
+		want := strings.Replace(file, `"h"`, `"h2"`, 1)
+		if !ok {
+			// Not offered, and refused all the same if it is sent.
+			t.Logf("not editable: %s", comment)
+			body, want = "type = \"smtp\"\nenabled = false\nhost = \"h2\"\npassword = \"••••••••\"\n", file
+		}
+		rec := saveSettings(t, s, "x", strings.Replace(body, `"h"`, `"h2"`, 1), true)
+		if got := read(t, chansPath); got != want {
+			t.Errorf("%s: %d %s\n%s", comment, rec.Code, banner(rec), got)
+		}
+	}
+}
+
+// A page that lists other values than the block on disk is no guide to what its
+// masks stand for, whoever made it.
+func TestMasksAreNotMatchedAcrossADifferentPage(t *testing.T) {
+	const disk = "host = \"h\"\npassword = \"live\"\ntoken = \"other\"\n"
+	for page, ok := range map[string]bool{
+		"host = \"h\"\npassword = \"••••••••\"\ntoken = \"••••••••\"\n":   true,
+		"password = \"••••••••\"\ntoken = \"••••••••\"\n":                 false, // fewer
+		"host = \"h\"\ntoken = \"••••••••\"\npassword = \"••••••••\"\n":   false, // another order
+		"host = \"h\"\n# password = \"••••••••\"\ntoken = \"••••••••\"\n": false, // commented out
+		"host = \"h\"\npassword = \"live\"\ntoken = \"••••••••\"\n":       false, // not masked
+	} {
+		if _, err := unmaskSecrets([]byte("token = \"••••••••\"\n"), []byte(page), []byte(disk), []byte(disk)); (err == nil) != ok {
+			t.Errorf("%q: %v", page, err)
+		}
+	}
+}
+
+// The last look does not depend on how the masks were matched up.
+func TestAMaskOnlyEverStandsForTheValueOnDisk(t *testing.T) {
+	const disk = "host = \"h\"\npassword = \"live\"\ntokens = [1, \"a\", \"b\"]\n# password = \"old\"\n# pin = \"past\"\n"
+	for _, tc := range []struct {
+		submitted, result string
+		ok                bool
+	}{
+		{"Password = \"••••••••\"\n", "Password = \"live\"\n", true},
+		{"password = \"••••••••\"\n", "password = \"h\"\n", false},
+		{"password = \"••••••••\"\n", "password = \"••••••••\"\n", false},
+		{"password = \"••••••••\"\n", "", false},
+		{"password = \"typed\"\n", "password = \"typed\"\n", true},
+		{"password = \"••••••••\"\n", "password = \"old\"\n", false},
+		{"pin = \"••••••••\"\n", "pin = \"past\"\n", true},
+		{"pin = \"••••••••\"\n", "pin = \"live\"\n", false},
+		{"token = \"••••••••\"\n", "token = \"live\"\n", false},
+		{"tokens = [\"••••••••\", \"••••••••\"]\n", "tokens = [\"a\", \"b\"]\n", true},
+		{"tokens = [\"••••••••\", \"••••••••\"]\n", "tokens = [\"b\", \"a\"]\n", false},
+	} {
+		if err := checkKept([]byte(tc.submitted), []byte(tc.result), []byte(disk)); (err == nil) != tc.ok {
+			t.Errorf("%q saved as %q: %v", tc.submitted, tc.result, err)
+		}
 	}
 }
 
