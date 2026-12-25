@@ -871,6 +871,14 @@ Notes on how it treats your files, since they hold every credential you have:
 - **A concurrent hand-edit wins.** Each page carries a content hash; if the
   file moved underneath you the save is a `409` and your change is not applied.
   A save that carries no hash gets the same answer.
+- **Symlinks are followed.** If `keys.toml` or `channels.toml` is a link, or lies
+  in a linked directory, a save changes the file it leads to and leaves the link
+  in place. hubbub must be able to write to that file's directory; if it cannot,
+  the save is refused and nothing changes. As with any save, the file keeps its
+  mode and then belongs to the user hubbub runs as. If hubbub was killed during a
+  save and you then point the link elsewhere before starting it again, look for a
+  leftover `.hubbub-edit-*` beside the old file: it holds credentials, and is not
+  cleaned up there.
 - **One file in trouble leaves the other editable.** You can still revoke a key
   while `channels.toml` is unreadable, or pause a channel while `keys.toml` is.
 - **An incomplete form changes nothing.** If the connection drops partway
@@ -1081,7 +1089,8 @@ Checklist for a real deployment:
   dashboard saves by writing a temp file next to the real one and renaming, so
   write permission on the files alone is not enough. Sandboxing is the usual
   thing in the way: under systemd's `ProtectSystem=strict` every save fails with
-  *read-only file system* until the directory is named in `ReadWritePaths=`
+  *read-only file system* until the directory is named in `ReadWritePaths=`. If
+  the files are symlinks, that goes for the directory they lead to
 - `logrotate` for the delivery log, with `copytruncate` — the log descriptor is
   held open, so rename-and-create rotation silently orphans every later line
 - The ops port bound somewhere the internet cannot reach

@@ -77,18 +77,32 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	// The rename has to land on the file itself. On a link it would put a plain file
+	// in its place, and what the link led to, in a repository say, would go stale
+	// unnoticed.
+	real, err := filepath.EvalSymlinks(f.Path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", f.Path, err)
+	}
 	_, out, err := f.Preview(etag, edit)
 	if err != nil {
 		return nil, err
 	}
 
-	tmp, err := stage(f.Path, out)
+	tmp, err := stage(real, out)
 	if err != nil {
 		return nil, err
 	}
 	// Removed on every failure path below; the successful rename makes it a no-op.
 	defer os.Remove(tmp)
 
+	// A link that was pointed elsewhere is a conflict, even if both files read the
+	// same: the edit would land in one that is no longer in use.
+	if now, err := filepath.EvalSymlinks(f.Path); err != nil {
+		return nil, fmt.Errorf("%s: %w", f.Path, err)
+	} else if now != real {
+		return nil, ErrConflict
+	}
 	// Last look before the rename commits. Everything since the check above —
 	// the transform, the loader's validation, a write and two fsyncs — is
 	// milliseconds of wall clock during which an operator's SSH edit can land,
@@ -103,7 +117,7 @@ func (f *File) Apply(etag string, edit Edit) ([]byte, error) {
 	} else if latest != etag {
 		return nil, ErrConflict
 	}
-	if err := commit(tmp, f.Path); err != nil {
+	if err := commit(tmp, real); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -212,13 +226,28 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
+// isTemp reports whether a file is named as os.CreateTemp names one for stage: digits
+// after the prefix. The directory may be the operator's own, a repository say, and a
+// file of theirs that only starts the same way is not ours to delete.
+func isTemp(name string) bool {
+	digits, ok := strings.CutPrefix(name, tempPrefix)
+	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
+}
+
 // SweepTemps removes leftover temp files from a write this package did not
 // finish. Called at startup: they hold credentials, and nothing else will ever
-// notice them.
+// notice them. They lie beside the real file; the directory of a link to it is swept
+// too, as that is where they once went.
 func SweepTemps(paths ...string) (removed []string) {
-	seen := map[string]bool{}
+	var dirs []string
 	for _, p := range paths {
-		dir := filepath.Dir(p)
+		dirs = append(dirs, filepath.Dir(p))
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			dirs = append(dirs, filepath.Dir(real))
+		}
+	}
+	seen := map[string]bool{}
+	for _, dir := range dirs {
 		if seen[dir] {
 			continue
 		}
@@ -228,7 +257,7 @@ func SweepTemps(paths ...string) (removed []string) {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasPrefix(e.Name(), tempPrefix) {
+			if !e.IsDir() && isTemp(e.Name()) {
 				full := filepath.Join(dir, e.Name())
 				if os.Remove(full) == nil {
 					removed = append(removed, full)
