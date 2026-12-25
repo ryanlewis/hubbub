@@ -759,6 +759,8 @@ Notes on how it treats your files, since they hold every credential you have:
 - **A concurrent hand-edit wins.** Each page carries a content hash; if the
   file moved underneath you the save is a `409` and your change is not applied.
   A save that carries no hash gets the same answer.
+- **One file in trouble leaves the other editable.** You can still revoke a key
+  while `channels.toml` is unreadable, or pause a channel while `keys.toml` is.
 - **An incomplete form changes nothing.** If the connection drops partway
   through sending one, or it is too large to read, the answer is a `400`.
 - **Destructive and freeform edits show a diff first.** Nothing structural can

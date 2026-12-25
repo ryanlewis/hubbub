@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1034,6 +1035,121 @@ func TestAnEditWithoutAnETagIsAConflict(t *testing.T) {
 			if read(t, keysPath) != keys || read(t, chansPath) != chans {
 				t.Errorf("%s, confirm=%q: a config file changed", path, confirm)
 			}
+		}
+	}
+}
+
+// offered is what a browser would submit for a form on the page, if it is there.
+func offered(page, action string) (form url.Values, ok bool) {
+	_, rest, ok := strings.Cut(page, `<form method="post" action="`+action+`"`)
+	if !ok {
+		return nil, false
+	}
+	body, _, _ := strings.Cut(rest, "</form>")
+	form = url.Values{}
+	for _, m := range hiddenInput.FindAllStringSubmatch(body, -1) {
+		form.Set(m[1], html.UnescapeString(m[2]))
+	}
+	if m := textarea.FindStringSubmatch(body); m != nil {
+		form.Set("body", html.UnescapeString(m[1]))
+	}
+	return form, true
+}
+
+var hiddenInput = regexp.MustCompile(`<input type="hidden" name="([^"]*)" value="([^"]*)">`)
+
+// The two files are edited apart, so trouble with one must not take away the
+// edits of the other: a key has to be revocable, and a channel paused, whatever
+// state the other file is in.
+func TestOneFileInTroubleLeavesTheOtherEditable(t *testing.T) {
+	const twoKeys = "[dev]\nkey = [\"nh_test_key_0123456789\", \"nh_next_key_0123456789\"]\nchannels = [\"ntfy\"]\n"
+	gone := func(t *testing.T, path string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := func(t *testing.T, path string) { writeFile(t, path, "[dev\nkey = \"nh_test_key_0123456789\"\n") }
+
+	type edit struct {
+		page, action string
+		typed        url.Values
+		want         string // in the file afterwards
+	}
+	callerEdits := []edit{
+		{"/admin", "/admin/callers", url.Values{"id": {"digest"}}, "[digest]"},
+		{"/admin", "/admin/callers/dev/rotate", nil, `"nh_next_key_0123456789", "nh_`},
+		{"/admin", "/admin/callers/dev/revoke", nil, `key = ["nh_next_key_0123456789"]`},
+		{"/admin", "/admin/callers/dev/grants", nil, "channels = []"},
+		{"/admin", "/admin/callers/dev/delete", nil, ""},
+	}
+	channelEdits := []edit{
+		{"/admin", "/admin/channels", url.Values{"id": {"phone"}, "type": {"ntfy"}}, "[phone]"},
+		{"/admin", "/admin/channels/ntfy/toggle", nil, "enabled = false"},
+		{"/admin?edit=ntfy", "/admin/channels/ntfy/settings", url.Values{"body": {"type = \"ntfy\"\ntopic = \"other\"\n"}}, `topic = "other"`},
+		{"/admin", "/admin/channels/ntfy/delete", nil, "# Channel instances."},
+	}
+	for _, tc := range []struct {
+		name         string
+		trouble      func(t *testing.T, path string)
+		keysHit      bool
+		says         string
+		edits        []edit
+		mustNotOffer string
+	}{
+		{"channels gone", gone, false, "reading channels", callerEdits, "/admin/channels"},
+		{"channels broken", broken, false, "", callerEdits, ""},
+		{"keys gone", gone, true, "reading keys", channelEdits, "/admin/callers"},
+		{"keys broken", broken, true, "reading keys", channelEdits, "/admin/callers"},
+	} {
+		for _, e := range tc.edits {
+			s, keysPath, chansPath := adminServer(t)
+			writeFile(t, keysPath, twoKeys)
+			hit, other := chansPath, keysPath
+			if tc.keysHit {
+				hit, other = keysPath, chansPath
+			}
+			tc.trouble(t, hit)
+
+			page := adminGet(t, s, e.page, adminEmail).Body.String()
+			check := func(what, page string) {
+				t.Helper()
+				if strings.Contains(page, `name="etag" value=""`) {
+					t.Errorf("%s: %s, %s has a form without its ETag", tc.name, e.action, what)
+				}
+				if !strings.Contains(page, tc.says) || strings.Contains(page, "nh_test_key_0123456789") {
+					t.Errorf("%s: %s, %s does not say what is wrong, or quotes the file", tc.name, e.action, what)
+				}
+				for _, claim := range []string{"No callers yet", "No channels yet", "No caller can send here yet"} {
+					if tc.keysHit != strings.HasPrefix(claim, "No channels") && tc.mustNotOffer != "" && strings.Contains(page, claim) {
+						t.Errorf("%s: %s, %s says %q of a file it could not read", tc.name, e.action, what, claim)
+					}
+				}
+			}
+			check("the page", page)
+			if _, ok := offered(page, tc.mustNotOffer); ok {
+				t.Errorf("%s: the page offers %s", tc.name, tc.mustNotOffer)
+			}
+			form, ok := offered(page, e.action)
+			if !ok {
+				t.Errorf("%s: the page does not offer %s", tc.name, e.action)
+				continue
+			}
+			for name, v := range e.typed {
+				form[name] = v
+			}
+			rec := adminPost(t, s, e.action, adminEmail, form)
+			answer := rec.Body.String()
+			check("the answer", answer)
+			if confirm, ok := offered(answer, e.action); ok && confirm.Get("confirm") == "1" {
+				rec = adminPost(t, s, e.action, adminEmail, confirm)
+				check("the answer to the confirmation", rec.Body.String())
+			}
+			if got := read(t, other); rec.Code != http.StatusOK || !strings.Contains(got, e.want) || strings.Contains(e.action, "delete") && strings.Contains(got, "\n[") {
+				t.Errorf("%s: %s: %d %s, leaving:\n%s", tc.name, e.action, rec.Code, banner(rec), got)
+			}
+			// A refused edit comes back with forms that work, too.
+			form.Set("etag", "stale")
+			check("a refusal", adminPost(t, s, e.action, adminEmail, form).Body.String())
 		}
 	}
 }

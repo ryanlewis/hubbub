@@ -356,7 +356,7 @@ label.grant:has(input:checked) .paused { color: inherit; }
 {{else}}
 
 <section>
-<h2>Channels <span class="count">{{len .Channels}}</span></h2>
+<h2>Channels{{if not .ChansFailed}} <span class="count">{{len .Channels}}</span>{{end}}</h2>
 <p class="lede">
   Where notifications go. Disabling one is a pause, not a purge — the spool is
   kept, so anything queued goes out when you enable it again. Deleting one
@@ -376,7 +376,7 @@ label.grant:has(input:checked) .paused { color: inherit; }
 
   {{/* The blast radius of the Delete button below, spelled out before it is
        pressed rather than in the confirmation after. */}}
-  <p class="rel">{{if .Grantees}}Granted to {{range $i, $c := .Grantees}}{{if $i}}, {{end}}<b>{{$c}}</b>{{end}}.{{else}}No caller can send here yet.{{end}}</p>
+  <p class="rel">{{if .Grantees}}Granted to {{range $i, $c := .Grantees}}{{if $i}}, {{end}}<b>{{$c}}</b>{{end}}.{{else if $.KeysFailed}}Who can send here is not known while keys.toml cannot be read.{{else}}No caller can send here yet.{{end}}</p>
 
   <div class="actions">
     <span class="grp">
@@ -420,10 +420,10 @@ label.grant:has(input:checked) .paused { color: inherit; }
   {{end}}
 </div>
 {{else}}
-{{if .ChansBlank}}<div class="banner err">{{.ChansBlank}}</div>{{else}}<div class="card plain"><span class="meta">No channels yet. Add one below, fill in its settings, then enable it.</span></div>{{end}}
+{{if .ChansBlank}}<div class="banner err">{{.ChansBlank}}</div>{{else if .ChansFailed}}<div class="card plain"><span class="meta">channels.toml cannot be read, so channels cannot be shown or edited here. The error is at the top of the page.</span></div>{{else}}<div class="card plain"><span class="meta">No channels yet. Add one below, fill in its settings, then enable it.</span></div>{{end}}
 {{end}}
 
-<details class="adder"{{if not (or .Channels .ChansBlank)}} open{{end}}>
+{{if not .ChansFailed}}<details class="adder"{{if not (or .Channels .ChansBlank)}} open{{end}}>
   <summary>+ Add a channel</summary>
   <div class="inner">
     <form method="post" action="/admin/channels" class="create">
@@ -440,11 +440,11 @@ label.grant:has(input:checked) .paused { color: inherit; }
     </form>
     <p class="hint">Created disabled, with no settings yet.</p>
   </div>
-</details>
+</details>{{end}}
 </section>
 
 <section>
-<h2>Callers <span class="count">{{len .Callers}}</span></h2>
+<h2>Callers{{if not .KeysFailed}} <span class="count">{{len .Callers}}</span>{{end}}</h2>
 <p class="lede">
   The machines allowed to post to <code>/v1/notify</code>, and what each one may
   reach. A key is shown once, when it is minted. Rotating adds a second key
@@ -508,10 +508,10 @@ label.grant:has(input:checked) .paused { color: inherit; }
   </div>
 </div>
 {{else}}
-{{if .KeysBlank}}<div class="banner err">{{.KeysBlank}}</div>{{else}}<div class="card plain"><span class="meta">No callers yet. Add one below to mint its first key.</span></div>{{end}}
+{{if .KeysBlank}}<div class="banner err">{{.KeysBlank}}</div>{{else if .KeysFailed}}<div class="card plain"><span class="meta">keys.toml cannot be read, so callers cannot be shown or edited here. The error is at the top of the page.</span></div>{{else}}<div class="card plain"><span class="meta">No callers yet. Add one below to mint its first key.</span></div>{{end}}
 {{end}}
 
-<details class="adder"{{if not (or .Callers .KeysBlank)}} open{{end}}>
+{{if not .KeysFailed}}<details class="adder"{{if not (or .Callers .KeysBlank)}} open{{end}}>
   <summary>+ Add a caller</summary>
   <div class="inner">
     <form method="post" action="/admin/callers" class="create">
@@ -524,7 +524,7 @@ label.grant:has(input:checked) .paused { color: inherit; }
     </form>
     <p class="hint">Generates a key, shown once, and grants nothing.</p>
   </div>
-</details>
+</details>{{end}}
 </section>
 
 {{end}}

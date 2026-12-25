@@ -173,23 +173,26 @@ func (s *Server) wholeForm(h http.HandlerFunc) http.HandlerFunc {
 // --- view model -------------------------------------------------------------
 
 type adminView struct {
-	Nonce      string
-	Chrome     chromeView
-	Channels   []adminChannel
-	Callers    []adminCaller
-	ChannelIDs []string
-	Types      []string
-	KeysETag   string
-	ChansETag  string
+	Nonce     string
+	Chrome    chromeView
+	Channels  []adminChannel
+	Callers   []adminCaller
+	Types     []string
+	KeysETag  string
+	ChansETag string
 	// Set when the file is blank and the hub is not using it, which an empty
 	// list would otherwise pass off as nothing being configured.
 	KeysBlank  error
 	ChansBlank error
-	Notice     string
-	Error      string
-	NewKey     *newKeyView
-	Confirm    *confirmView
-	Editing    string
+	// Set when the file could not be read, or keys.toml not parsed. Nothing is
+	// known of what is in it then, and an edit to it would be refused.
+	KeysFailed  bool
+	ChansFailed bool
+	Notice      string
+	Error       string
+	NewKey      *newKeyView
+	Confirm     *confirmView
+	Editing     string
 }
 
 type adminChannel struct {
@@ -266,8 +269,14 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Version: Version,
 		Actor:   actor(r),
 	}
-	if err := s.fillAdminState(v); err != nil {
-		v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
+	// Each on its own: a key has to be revocable while channels.toml is in
+	// trouble, and a channel paused while keys.toml is.
+	chErr, keyErr := s.fillChannels(v), s.fillCallers(v)
+	v.ChansFailed, v.KeysFailed = chErr != nil, keyErr != nil
+	for _, err := range []error{chErr, keyErr} {
+		if err != nil {
+			v.Error = strings.TrimSpace(v.Error + "\n" + errText(err))
+		}
 	}
 
 	// The dashboard displays live credentials and drives state changes, so it
@@ -284,10 +293,10 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 	renderPageTemplateStatus(w, tmpl, "admin.html", v, "text/html; charset=utf-8", status)
 }
 
-// fillAdminState reads both config files fresh. The files are the source of
-// truth for the editor — the in-memory store lags a hand edit by up to two
-// polls, and it does not retain adapter settings at all.
-func (s *Server) fillAdminState(v *adminView) error {
+// fillChannels and fillCallers read the config files fresh, in that order. The
+// files are the source of truth for the editor — the in-memory store lags a
+// hand edit by up to two polls, and it does not retain adapter settings at all.
+func (s *Server) fillChannels(v *adminView) error {
 	chSrc, chETag, err := s.Admin.Channels.Read()
 	if err != nil {
 		return fmt.Errorf("reading channels: %w", err)
@@ -307,7 +316,6 @@ func (s *Server) fillAdminState(v *adminView) error {
 		}
 		v.Channels = append(v.Channels, c)
 	}
-	v.ChannelIDs = live.IDs()
 	// The create form offers only what this deployment will actually write.
 	// Cosmetic — handleChannelCreate refuses the same types on its own, since a
 	// form is a suggestion and the check has to hold against a hand-rolled POST.
@@ -316,7 +324,10 @@ func (s *Server) fillAdminState(v *adminView) error {
 			v.Types = append(v.Types, t)
 		}
 	}
+	return nil
+}
 
+func (s *Server) fillCallers(v *adminView) error {
 	keySrc, keyETag, err := s.Admin.Keys.Read()
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
@@ -328,12 +339,13 @@ func (s *Server) fillAdminState(v *adminView) error {
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
 	}
+	live := s.Store.Channels()
 	for _, c := range ring.Callers() {
 		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent}
 		for _, k := range c.Keys {
 			ac.Keys = append(ac.Keys, adminKey{Prefix: prefixOf(k)})
 		}
-		for _, ch := range v.ChannelIDs {
+		for _, ch := range live.IDs() {
 			g := adminGrant{Channel: ch, Granted: c.Permitted(ch)}
 			if lc, ok := live.Get(ch); ok {
 				g.Enabled = lc.Enabled
