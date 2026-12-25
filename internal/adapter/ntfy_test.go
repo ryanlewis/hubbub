@@ -128,22 +128,121 @@ func TestNtfyRefusesToFollowARedirect(t *testing.T) {
 	}
 }
 
-func TestNtfyTruncatesLongMessage(t *testing.T) {
-	var got map[string]any
+// strictNtfy refuses what a stock ntfy refuses for size, with the same
+// off-by-one: a body or a message that *reaches* the limit is over it.
+func strictNtfy(t *testing.T, got *ntfyPublish) string {
+	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &got)
+		if len(body) >= 8192 {
+			http.Error(w, "JSON body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		*got = ntfyPublish{}
+		if err := json.Unmarshal(body, got); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		got.size = len(body)
+		if len(got.Message) >= 4096 {
+			http.Error(w, "attachments not allowed", http.StatusBadRequest)
+		}
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
 
+type ntfyPublish struct {
+	Title, Message string
+	Tags           []string
+	size           int
+}
+
+// A size refusal is a 4xx, so it is permanent: the alert is dropped, not
+// retried. Everything ingest accepts has to fit, whatever it is made of.
+func TestNtfyFitsEveryAcceptedMessage(t *testing.T) {
+	const marker = "…[truncated]"
+	fill := func(s string, n int) string { return strings.Repeat(s, n/len(s)) }
+	maxTags := make([]string, notify.MaxTags)
+	for i := range maxTags {
+		maxTags[i] = fill(`"`, notify.MaxTagLen)
+	}
+
+	for _, tc := range []struct {
+		name, title, message string
+		tags                 []string
+		cut                  bool
+	}{
+		{name: "one byte under the message limit", message: fill("a", 4095)},
+		{name: "at the message limit", message: fill("a", 4096), cut: true},
+		{name: "emoji", message: fill("🔥", 4096), cut: true},
+		{name: "replacement characters", message: fill("\uFFFD", 4096)},
+		{name: "angle brackets", message: fill("<", 4095)},
+		{name: "ampersands", message: fill("&", 4095)},
+		{name: "xml log", message: fill("<item id=\"1\">a & b</item>\n", 4000)},
+		{name: "quotes", message: fill(`"`, 4096), cut: true},
+		{name: "backslashes", message: fill(`\`, 4096), cut: true},
+		{name: "newlines", message: "x" + fill("\n", 4095), cut: true},
+		{name: "tabs", message: "x" + fill("\t", 4095), cut: true},
+		{name: "line separators", message: "x" + fill("\u2028", 4095), cut: true},
+		{name: "quotes only at the front", message: fill(`"`, 3000) + fill("a", 1096),
+			title: fill(`"`, notify.MaxTitleLen), tags: maxTags, cut: true},
+		{name: "largest title and tags", message: "disk full",
+			title: fill(`"`, notify.MaxTitleLen), tags: maxTags},
+		{name: "largest everything", message: fill(`"`, 4096),
+			title: fill(`"`, notify.MaxTitleLen), tags: maxTags, cut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := note()
+			n.Message, n.Tags = tc.message, tc.tags
+			if tc.title != "" {
+				n.Title = tc.title
+			}
+			if err := n.Validate(); err != nil {
+				t.Fatalf("ingest would refuse this, so it proves nothing: %v", err)
+			}
+			var got ntfyPublish
+			if err := ntfyFor(t, strictNtfy(t, &got)).Send(context.Background(), n); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			if got.Title != n.Title || strings.Join(got.Tags, ",") != strings.Join(n.Tags, ",") {
+				t.Errorf("title or tags changed; only the message may give")
+			}
+			if !tc.cut {
+				if got.Message != n.Message {
+					t.Errorf("message changed: %d bytes became %d", len(n.Message), len(got.Message))
+				}
+				return
+			}
+			kept, marked := strings.CutSuffix(got.Message, marker)
+			if !marked || !strings.HasPrefix(n.Message, kept) || strings.ContainsRune(kept, '\uFFFD') {
+				t.Errorf("want a clean prefix and the marker, got %d bytes ending %q", len(got.Message), got.Message[len(got.Message)-20:])
+			}
+			// Cut to fit, not to be safe: what is dropped is the end of an alert.
+			if len(got.Message) < 4095-8 && got.size < 8191-32 {
+				t.Errorf("cut to %d bytes (JSON %d) with room to spare", len(got.Message), got.size)
+			}
+		})
+	}
+}
+
+// The other side of the same limit: a body one byte inside it is accepted
+// today, and must not start losing its tail to a margin.
+func TestNtfyLeavesAFullBodyAlone(t *testing.T) {
+	var got ntfyPublish
+	a := ntfyFor(t, strictNtfy(t, &got))
 	n := note()
-	n.Message = strings.Repeat("x", 10000)
-	if err := ntfyFor(t, ts.URL).Send(context.Background(), n); err != nil {
+	n.Message = strings.Repeat(`"`, 4000)
+	if err := a.Send(context.Background(), n); err != nil {
 		t.Fatal(err)
 	}
-	msg := got["message"].(string)
-	if len(msg) > 4096 || !strings.HasSuffix(msg, "…[truncated]") {
-		t.Errorf("message len %d, suffix %q", len(msg), msg[len(msg)-20:])
+	room := 8191 - got.size
+	n.Message += strings.Repeat(`"`, room/2) + strings.Repeat("a", room%2)
+	if err := a.Send(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	if got.size != 8191 || got.Message != n.Message {
+		t.Errorf("JSON %d bytes, message intact = %v; want 8191 and intact", got.size, got.Message == n.Message)
 	}
 }
 

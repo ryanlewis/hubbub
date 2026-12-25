@@ -19,7 +19,21 @@ import (
 // the body), not header-mapped publishing: titles with emoji/unicode break
 // HTTP headers. The topic token stays in the auth header.
 
-const ntfyMaxMessageBytes = 4096
+// Both limits are ntfy's defaults, read from its v2.14.0 source, and both are
+// one byte less than the number ntfy documents: it peeks that many bytes and
+// treats a read that fills the buffer as over the limit. Missing either loses
+// the alert, because a 4xx is permanent.
+const (
+	// message-size-limit is 4096. A message that reaches it stops being text
+	// and becomes an attachment: a 400 where attachments are off, and "You
+	// received a file" on the phone where they are on.
+	ntfyMaxMessageBytes = 4096 - 1
+	// The JSON publish endpoint reads at most twice message-size-limit, for
+	// the whole encoded body: escapes, title, tags and topic included.
+	ntfyMaxBodyBytes = 2*4096 - 1
+
+	ntfyTruncated = "…[truncated]"
+)
 
 func init() {
 	Register("ntfy", func(id string, decode Decode) (Adapter, error) {
@@ -84,17 +98,46 @@ var ntfyPriorities = map[notify.Priority]int{
 	notify.PriorityUrgent:  5,
 }
 
-func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
+// encode builds the publish body, cutting the message until ntfy will take it.
+// Only the message gives: the title is what a phone shows first, and at the
+// ingest caps the title and tags still leave it over 5 KB of the body.
+func (a *ntfyAdapter) encode(n notify.Notification) ([]byte, error) {
 	body := map[string]any{
 		"topic":    a.topic,
 		"title":    n.Title,
-		"message":  notify.TruncateBytes(n.Message, ntfyMaxMessageBytes, "…[truncated]"),
 		"priority": ntfyPriorities[n.Priority],
 	}
 	if len(n.Tags) > 0 {
 		body["tags"] = n.Tags
 	}
-	payload, err := json.Marshal(body)
+	for limit := ntfyMaxMessageBytes; ; {
+		message := notify.TruncateBytes(n.Message, limit, ntfyTruncated)
+		body["message"] = message
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		// json.Marshal's HTML-safe escaping turns each <, > and & into six
+		// bytes, which would cost an XML or stack-trace excerpt most of its
+		// text. Nothing here is served as a page.
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(body); err != nil {
+			return nil, err
+		}
+		payload := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		over := len(payload) - ntfyMaxBodyBytes
+		// The second test only stops the loop: with nothing left to cut, an
+		// absurd topic in the config is ntfy's to refuse.
+		if over <= 0 || len(message) <= len(ntfyTruncated) {
+			return payload, nil
+		}
+		// An escaped byte takes at most two, so half the excess is the least
+		// that could be enough. Measuring again, rather than predicting what
+		// the encoder escapes, keeps the cut from dropping text that fits.
+		limit = len(message) - (over+1)/2
+	}
+}
+
+func (a *ntfyAdapter) Send(ctx context.Context, n notify.Notification) error {
+	payload, err := a.encode(n)
 	if err != nil {
 		return Permanent("encode: %v", err)
 	}
