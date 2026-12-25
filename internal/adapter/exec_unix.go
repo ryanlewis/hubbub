@@ -8,6 +8,17 @@ import (
 	"syscall"
 )
 
+// badCommandErrors are what a start fails with, besides a missing file and a lack
+// of permission, when the command itself is wrong: not a program and without a
+// shebang, a path that goes through a file, a link or a shebang that leads back to
+// itself, a name that is too long, or a NUL in the path or an argument.
+var badCommandErrors = []error{
+	syscall.ENOEXEC, syscall.ENOTDIR, syscall.ELOOP, syscall.ENAMETOOLONG, syscall.EINVAL,
+}
+
+// killHasCode is whether a killed process has an exit code. A variable for tests.
+var killHasCode = false
+
 // setProcessGroup makes the child the leader of a new process group, so the
 // per-attempt timeout can reach everything it spawned rather than just the
 // script itself.

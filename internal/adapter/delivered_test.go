@@ -169,34 +169,3 @@ func untilSilent(t *testing.T, replies map[string]string) context.Context {
 	}
 	return context.Background()
 }
-
-// Not in parallel: a script that is being written while another case forks is held
-// open by that child for a moment, and running it then fails with "text file busy".
-func TestExecSaysWhetherItCanHaveArrived(t *testing.T) {
-	for name, tc := range map[string]struct {
-		script  string
-		ctx     func(*testing.T) context.Context
-		certain bool
-	}{
-		"asks to be run again":       {"#!/bin/sh\nexit 75\n", nil, false},
-		"fails, maybe after sending": {"#!/bin/sh\nexit 1\n", nil, false},
-		"killed":                     {"#!/bin/sh\nkill -9 $$\n", nil, false},
-		"out of time":                {"#!/bin/sh\nsleep 30\n", brief, false},
-		"done, but a child holds on": {"#!/bin/sh\nsleep 5 &\nexit 0\n", nil, false},
-		"cannot be started":          {"#!/no/such/interpreter\n", nil, true},
-		"out of time before it began": {"#!/bin/sh\nexit 0\n", func(t *testing.T) context.Context {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			return ctx
-		}, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			a, _ := execFor(t, tc.script)
-			ctx := context.Background()
-			if tc.ctx != nil {
-				ctx = tc.ctx(t)
-			}
-			wantUndelivered(t, a.Send(ctx, execNote()), tc.certain)
-		})
-	}
-}

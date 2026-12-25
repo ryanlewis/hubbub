@@ -246,6 +246,9 @@ func TestExecTimeoutKillsTheWholeProcessGroup(t *testing.T) {
 	if se.Kind != KindRetryable {
 		t.Errorf("kind = %v, want KindRetryable: a slow script is a blip, not a verdict", se.Kind)
 	}
+	if !strings.Contains(se.Reason, "timed out") {
+		t.Errorf("reason = %q, want it to say that the time was up", se.Reason)
+	}
 	if elapsed > 5*time.Second {
 		t.Errorf("Send took %v — the attempt deadline did not bound it", elapsed)
 	}

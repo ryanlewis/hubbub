@@ -13,6 +13,12 @@ import (
 
 func setProcessGroup(*exec.Cmd) {}
 
+// badCommandErrors has none to name here, so such a command is retried.
+var badCommandErrors []error
+
+// killHasCode: Windows ends a killed process with exit code 1.
+var killHasCode = true
+
 func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return os.ErrProcessDone

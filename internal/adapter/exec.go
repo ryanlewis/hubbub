@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,54 +166,75 @@ func (a *execAdapter) Send(ctx context.Context, n notify.Notification) error {
 	// a script that shelled out to a curl against a black-holed host is exactly
 	// the case this exists for, and killing only the script leaves the curl
 	// holding the channel's pipes.
-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	killed := false // read only after Run, which waits for a Cancel under way
+	cmd.Cancel = func() error {
+		err := killProcessGroup(cmd)
+		killed = err == nil
+		return err
+	}
 	// Backstop for anything that escaped the group kill — Wait would otherwise
 	// block on an inherited pipe for as long as a grandchild cares to hold it.
 	cmd.WaitDelay = execWaitDelay
 
-	// Only a script that never ran has certainly not delivered. One that exits 75
-	// may have: that is what its curl giving up on a slow server looks like.
 	runErr := cmd.Run()
-	started := cmd.Process != nil
 	reason := execReason(stderr.String())
+	name := filepath.Base(a.command)
 
-	if runErr == nil {
+	if cmd.Process == nil {
+		// Never started, so certainly not delivered. Whatever follows a start may
+		// have been: a script that exits 75 is also what its curl giving up on a
+		// slow server looks like.
+		if isBadCommand(runErr) {
+			return Permanent("exec: %v", runErr).NotDelivered()
+		}
+		return Retryable("exec: %v", runErr).NotDelivered()
+	}
+
+	// The code the script exited with is its verdict, so that is what counts, not
+	// the error from Run. Run also fails after an exit 0: if a child the script left
+	// behind still holds its stderr when execWaitDelay is over, or if ctx ends just
+	// as the script does. A kill never leaves an exit 0, so that is never the
+	// timeout's doing.
+	switch code := cmd.ProcessState.ExitCode(); {
+	case code == 0:
 		return nil
-	}
-	// The parent context ending is a shutdown or a config reload that could not
-	// wait any longer, and the worker reads that as "no verdict" and leaves the
-	// message spooled. Only the per-attempt deadline is this adapter's to
-	// classify, and a script that ran long is the textbook retryable failure.
-	if ctx.Err() != nil {
-		se := Retryable("exec: %s timed out%s", filepath.Base(a.command), withReason(reason))
-		se.Undelivered = !started
-		return se
-	}
-
-	var ee *exec.ExitError
-	if !errors.As(runErr, &ee) {
-		// Never started: not found, not executable, not a directory. All of
-		// them are config errors that retrying for a TTL cannot fix. Or it is done,
-		// and something it left behind still holds its stderr.
-		se := Permanent("exec: %v", runErr)
-		se.Undelivered = !started
-		return se
-	}
-	code := ee.ExitCode()
-	switch {
+	case wasCutOff(code, ctx.Err() != nil, killed, killHasCode):
+		// The parent context ending is a shutdown or a config reload that could not
+		// wait any longer, and the worker reads that as "no verdict" and leaves the
+		// message spooled. Only the per-attempt deadline is this adapter's to
+		// classify, and a script that ran long is the textbook retryable failure.
+		return Retryable("exec: %s timed out%s", name, withReason(reason))
 	case code < 0:
 		// Signalled by something other than us — the OOM killer, an operator's
 		// pkill, a crash. That is a statement about the host, not about the
 		// message, so it earns another go.
-		return Retryable("exec: %s %s%s", filepath.Base(a.command), ee.String(), withReason(reason))
+		return Retryable("exec: %s %v%s", name, runErr, withReason(reason))
 	case code == execTempFail:
 		// No rate-limited kind here: an exit code carries no not-before, so
 		// there is nothing to honour and the generic backoff is the honest
 		// answer. A script that knows it is throttled should sleep or exit 75.
-		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", filepath.Base(a.command), code, withReason(reason))
+		return Retryable("exec: %s exit %d (EX_TEMPFAIL)%s", name, code, withReason(reason))
 	default:
-		return Permanent("exec: %s exit %d%s", filepath.Base(a.command), code, withReason(reason))
+		return Permanent("exec: %s exit %d%s", name, code, withReason(reason))
 	}
+}
+
+// wasCutOff reports whether a script that did not exit 0 ended because its time was
+// up, and not by itself. As a rule a killed process has no exit code, -1 here. Where a kill leaves
+// one like any other, only a kill that was sent tells the two apart.
+func wasCutOff(code int, ctxDone, killed, killHasCode bool) bool {
+	if killHasCode {
+		return killed
+	}
+	return ctxDone && code < 0
+}
+
+// isBadCommand reports whether a start failed because of what is configured, which
+// retrying for a TTL cannot fix. Any other start can work a moment later: a script
+// that is just being saved, or a host that is out of descriptors or memory.
+func isBadCommand(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		slices.ContainsFunc(badCommandErrors, func(bad error) bool { return errors.Is(err, bad) })
 }
 
 // env is minimal on purpose: hubbub's own environment can hold credentials
@@ -260,21 +282,23 @@ func withReason(reason string) string {
 }
 
 // cappedBuffer keeps the first limit bytes and discards the rest, while still
-// reporting a full write. os/exec copies stderr in its own goroutine, so
-// refusing bytes here would stall that copy and, with it, Wait.
+// reporting a full write. os/exec copies stderr in its own goroutine and closes
+// the pipe at the first write that falls short, so refusing bytes here would kill
+// a script with SIGPIPE at whatever it says next.
 type cappedBuffer struct {
 	buf   bytes.Buffer
 	limit int
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
 	if room := c.limit - c.buf.Len(); room > 0 {
 		if len(p) > room {
 			p = p[:room]
 		}
 		c.buf.Write(p)
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (c *cappedBuffer) String() string { return c.buf.String() }

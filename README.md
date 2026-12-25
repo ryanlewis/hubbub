@@ -350,18 +350,25 @@ adapters:
 
 | Exit | Meaning |
 |---|---|
-| `0` | Delivered |
+| `0` | Delivered, whatever the script wrote or left running |
 | `75` | `EX_TEMPFAIL` from `sysexits.h` — retry with backoff, until the TTL |
 | anything else | Permanent failure; never retried |
+| did not start | Retry with backoff if the cause can pass: a script that is just being saved, or a host out of file descriptors. Permanent if the command itself is wrong: the script or its interpreter is missing, has no permission or is not a program, or the path is invalid or leads back to itself |
 
 A script killed by a signal (the OOM killer, say) is treated as retryable: that
 is a statement about the host, not about the message. There is no rate-limited
 exit code, because an exit status carries no not-before for hubbub to honour — a
 script that knows it is throttled should exit `75` and let the backoff run.
 
+**If the script sends in the background, `wait` for it before you exit.** An exit
+`0` says that the alert was delivered, so a send that fails after that goes
+unseen. A child that you do leave running should not keep the script's stderr:
+start it with `2>/dev/null`. Otherwise each alert takes two seconds longer, and
+then the child's stderr is closed, which can end it.
+
 Write diagnostics to **stderr**: it becomes the `failed: <reason>` in the
 response and the delivery log, folded to a single line and clipped to 512 bytes.
-Stdout goes to `/dev/null`.
+Write as much as you like; the rest is dropped. Stdout goes to `/dev/null`.
 
 The per-attempt timeout (`attempt_timeout` in `hubbub.toml`) kills the **whole
 process group**, so a script that shelled out to a curl against a black-holed
