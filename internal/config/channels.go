@@ -110,6 +110,9 @@ func LoadChannels(path string) (*ChannelSet, error) {
 // against name. See ParseKeys for why validation never goes through a temp
 // file: this one would leave SMTP passwords behind rather than bearer keys.
 func ParseChannels(src []byte, name string) (*ChannelSet, error) {
+	if err := rejectCaseTwins(name, "channel", src); err != nil {
+		return nil, err
+	}
 	// Primitive defers each block's decode until we know which adapter owns
 	// it. The metadata tracks what every deferred decode consumed, so the
 	// unknown-key check at the end still covers adapter settings.
@@ -168,8 +171,13 @@ func ParseChannels(src []byte, name string) (*ChannelSet, error) {
 // usable. It answers "what would this file declare" for an edit that has not
 // been committed yet — including for a block half-written enough that
 // ParseChannels would refuse it, since a refused edit is exactly when knowing
-// the intended type still matters.
+// the intended type still matters. The exception is a block that spells one
+// setting two ways, which claims no particular type and is refused here as it
+// is by ParseChannels.
 func DeclaredTypes(src []byte, name string) (map[string]string, error) {
+	if err := rejectCaseTwins(name, "channel", src); err != nil {
+		return nil, err
+	}
 	var entries map[string]toml.Primitive
 	md, err := toml.Decode(string(src), &entries)
 	if err != nil {
