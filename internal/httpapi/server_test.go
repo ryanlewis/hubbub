@@ -190,6 +190,25 @@ func TestDashboardTestSaysThatAnAddressWasRefused(t *testing.T) {
 	}
 }
 
+// busyAdapter fails, while another message to the channel goes out in part.
+type busyAdapter struct{ m *metrics.Metrics }
+
+func (b busyAdapter) Send(context.Context, notify.Notification) error {
+	b.m.PartialDelivery("ntfy")
+	return adapter.Permanent("no")
+}
+
+func TestDashboardTestThatFailedSaysOnlyThat(t *testing.T) {
+	s, _, _ := adminServer(t)
+	if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: busyAdapter{s.Metrics}, Settings: [32]byte{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	got := banner(adminPost(t, s, "/admin/channels/ntfy/test", adminEmail, url.Values{}))
+	if !strings.Contains(got, "failed: no") || strings.Contains(got, "was refused") {
+		t.Errorf("the page says %q, want only that the test failed", got)
+	}
+}
+
 func TestNotifyQueuedWhenChannelDown(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

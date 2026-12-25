@@ -387,7 +387,7 @@ func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 	})
 	notice := fmt.Sprintf("Test send to %q: %s (%s).", id, result, results[id])
 	// It can have been another message at this moment. It is as true then.
-	if s.Metrics.Partial(id) > partial {
+	if results[id] == "ok" && s.Metrics.Partial(id) > partial {
 		notice += " An address of this channel was refused. The service log says which one, and why."
 	}
 	s.ok(w, r, notice)

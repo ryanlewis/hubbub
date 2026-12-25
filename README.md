@@ -303,9 +303,12 @@ With several addresses in `to`, `ok` means that the mail server accepted the mai
 for at least one of them. An address it refuses does not get that alert later, not
 even if the refusal was only for now: a second attempt would send everyone else a
 second copy. So a server that turns a first mail away for a few minutes makes that
-address miss it. Only when all are refused is the mail tried again, if any of the
-refusals can pass. Give an address that must not miss an alert a channel of its own.
+address miss it. Give an address that must not miss an alert a channel of its own.
 There every refusal that can pass is retried.
+
+As long as nobody has the mail, it is tried again for all of them. That is so if all
+are refused and any of the refusals can pass, if the connection is lost, or if the
+server puts off the whole mail with a `4xx`.
 
 Two kinds of server need the list split into several channels. One that takes only
 so many addresses per mail refuses the rest each time, so they never get anything.
@@ -1004,7 +1007,9 @@ so an alert can wait for it to rise. In Prometheus:
   expr: increase(notify_partial_deliveries_total[1h]) > 0
 ```
 
-The address and the reason are in hubbub's own log at that time.
+The address and the reason are in hubbub's own log at that time. The counter starts
+at 0 again with each start of the hub. So the rule misses a refusal that comes just
+before a stop, or before the first collection after a start. The log has those too.
 
 Label values are channel ids and outcomes only — never caller ids or payload
 content.

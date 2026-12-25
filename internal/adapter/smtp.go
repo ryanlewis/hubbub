@@ -320,12 +320,13 @@ type refusal struct{ addr, reason string }
 // refusals can pass, all of them are tried again.
 func (a *smtpAdapter) envelope(ctx context.Context, c *smtp.Client) (io.WriteCloser, []refusal, error) {
 	var refused []refusal
-	var worst, last *SendError // last is nil if the address before was accepted
+	var worst *SendError
+	justRefused := false
 	fail := func(stage string, err error) error {
-		// Some servers refuse an address and hang up. The refusal is the reason
-		// then, and one for good must not be retried as a lost connection.
-		if last != nil && ctx.Err() == nil && hungUp(err) {
-			return last
+		// Some servers refuse an address and hang up. That is a refusal of all, and
+		// must not be retried as a lost connection if none of them can pass.
+		if justRefused && ctx.Err() == nil && hungUp(err) {
+			return worst
 		}
 		se := a.classify(ctx, stage, err)
 		if n := len(refused); n > 0 {
@@ -336,7 +337,7 @@ func (a *smtpAdapter) envelope(ctx context.Context, c *smtp.Client) (io.WriteClo
 	for _, to := range a.rcpt {
 		err := c.Rcpt(to)
 		if err == nil {
-			last = nil
+			justRefused = false
 			continue
 		}
 		var reply *textproto.Error
@@ -344,10 +345,11 @@ func (a *smtpAdapter) envelope(ctx context.Context, c *smtp.Client) (io.WriteClo
 		if !errors.As(err, &reply) || reply.Code < 400 || reply.Code == 421 {
 			return nil, nil, fail("rcpt to", err)
 		}
-		last = a.classify(ctx, "rcpt to", err)
+		justRefused = true
+		se := a.classify(ctx, "rcpt to", err)
 		refused = append(refused, refusal{to, fmt.Sprintf("%d %s", reply.Code, reply.Msg)})
-		if worst == nil || last.Kind > worst.Kind {
-			worst = last
+		if worst == nil || se.Kind > worst.Kind {
+			worst = se
 		}
 	}
 	if len(refused) == len(a.rcpt) {
