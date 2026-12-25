@@ -122,9 +122,6 @@ Fire a test send through one channel end to end, from the ops port:
 curl -s -X POST localhost:2112/test/ntfy
 ```
 
-On an email channel with several addresses, `ok` means at least one of them, so
-look for the others in the log. The dashboard's test button says if one was refused.
-
 The API describes itself, including the channel ids this instance has:
 
 ```sh
@@ -317,23 +314,20 @@ several addresses the channel is parked only if nobody got the mail.
 With several addresses in `to`, `ok` means that the mail server accepted the mail
 for at least one of them. An address it refuses does not get that alert later, not
 even if the refusal was only for now: a second attempt would send everyone else a
-second copy. So a server that turns a first mail away for a few minutes makes that
-address miss it. Give an address that must not miss an alert a channel of its own.
-There every refusal that can pass is retried.
+second copy. Give an address that must not miss an alert a channel of its own. There
+every refusal that can pass is retried.
 
-As long as nobody has the mail, it is tried again for all of them. That is so if all
-are refused and any of the refusals can pass, if the connection is lost, or if the
-server puts off the whole mail with a `4xx`.
+As long as nobody has the mail, it is tried again for all of them. It is given up at
+once only if the server refuses every address, or the mail itself, for good.
 
-Two kinds of server need the list split into several channels. One that takes only
-so many addresses per mail refuses the rest each time, so they never get anything.
-One that hangs up when it refuses an address still stops the mail for all of them,
-as if it had refused them all.
+Two kinds of server need the list split into several channels: one that takes only so
+many addresses per mail, as the rest never get anything, and one that hangs up when it
+refuses an address, as then nobody does.
 
-When the mail went out to the others, each refused address is logged on stderr with
+When the mail went out to the others, each refused address is in the service log with
 the server's reason, and named nowhere else. The mail also counts in
-[`notify_partial_deliveries_total`](#operating-it). Without `[ops]` there are no
-metrics, and the log is the only sign.
+[`notify_partial_deliveries_total`](#operating-it), and the dashboard's test button
+says if one was refused.
 
 For iCloud specifically: `password` must be an [app-specific
 password](https://support.apple.com/en-us/102654), `from` must be your iCloud
@@ -433,27 +427,11 @@ stdin as data** — no `eval`. A leaked API key yields attacker-controlled text,
 never command choice; that boundary only holds if the script keeps it.
 
 Because a channel's settings name a command, **write access to `channels.toml`
-is code execution as the service user**. Over SSH that changes nothing — you
-needed a shell to edit the file. Through `/admin` it would, so **the dashboard
-refuses to write exec channels by default**:
-
-```toml
-[admin]
-auth = "exe-dev"
-allowed_emails = ["you@example.com"]
-allow_exec_channels = true   # default false
-```
-
-Off, the dashboard won't create an exec channel, won't rewrite another channel
-into one, and won't edit an existing one's settings — all three, because the
-settings editor replaces a block's whole body and gating only the create form
-would be theatre. It can still pause, resume, delete, test and grant an exec
-channel: those act on a command you already chose, and being able to pause a
-misfiring one from a phone is worth more than the difference refusing it makes.
-
-Turn it on if you'd rather have the convenience, knowing it makes `/admin` —
-whose identity is a proxy header — a way to run code on the box. See
-[SECURITY.md](SECURITY.md).
+is code execution as the service user**. So **the dashboard refuses to write exec
+channels by default**: it won't create one, turn another channel into one, or edit
+the settings of an existing one. It can still pause, resume, delete, test and grant
+one. `allow_exec_channels = true` under `[admin]` lifts that, and makes `/admin` a way
+to run code on the box. See [SECURITY.md](SECURITY.md).
 
 The table name is the channel id that permissions and results refer to; `type`
 picks the adapter. Several instances of one type are fine. Because the id is a
@@ -517,15 +495,10 @@ complete email. Anything starting `<!doctype` or `<html` is treated as a whole
 document and used verbatim — wrapping it would nest `<html>` inside a `<body>`
 and leave the result to each client's error recovery.
 
-It is passed through as written. Control characters are stripped; no tags,
-attributes or URLs are filtered. That is a deliberate trust decision: posting at
-all requires a key the operator issued to a machine the operator runs, which is
-the same trust that already lets a caller put arbitrary *text* in front of the
-operator, and the receiving mail client is itself a sanitiser that drops scripts
-and blocks remote images. Sanitising properly would mean parsing HTML, which the
-Go standard library cannot do — and a parser is not worth a dependency for
-content that is already trusted. **Treat "can post to this hub" as "can put
-arbitrary markup in the operator's inbox"** when deciding who gets a key.
+It is passed through as written: control characters are stripped, but no tags,
+attributes or URLs are filtered. **Treat "can post to this hub" as "can put arbitrary
+markup in the operator's inbox"** when deciding who gets a key.
+[SECURITY.md](SECURITY.md) says why.
 
 `channels` narrows, never widens, and is not silently intersected: naming a
 channel the key lacks is a `403`, so a caller always knows its send didn't do
@@ -663,17 +636,15 @@ long passed its `ts`.
 
 **If the hub's clock is set back** by up to a minute, the log stays at its last
 time until the clock has caught up. By more, the log follows the clock, and the
-service log says so once, with both times. What is logged from then on comes
-back on every poll, and counts towards `limit`, until you hold a time later than
-any from before. Leave `since` where it is until then, and skip what you already
-have: the same `requestId`, `channel` and `outcome`.
+service log says so once, with both times. What is logged from then on comes back on
+every poll, and counts towards `limit`, until you hold a time later than any from
+before. Until then leave `since` where it is and skip what you have, by `requestId`,
+`channel` and `outcome`.
 
-The hub knows of the step only from the last 32 MB of the log. If the log is
-rotated before the clock has caught up, or the step lies further back than that,
-start again without `since`, or you are given nothing until the clock has passed
-yours. With a clock that had been far ahead, rotate the log and then do the
-same: it ends the repeats, but what was logged up to the rotation is then in the
-rotated file only.
+If the log is rotated before the clock has caught up, or the step lies more than 32 MB
+back in it, start again without `since`, or you are given nothing until the clock has
+passed yours. With a clock that had been far ahead, rotate the log and then do the
+same: it ends the repeats.
 
 Unknown query parameters are rejected with `400`, for the same reason unknown
 body fields are: a misspelled `chanel=` that quietly returns everything is a
@@ -693,95 +664,48 @@ successful reads with the credential that was used and the query it ran. The res
 `Cache-Control: no-store, private`, like the dashboard, because it is the same
 content in JSON.
 
-The read covers the tail of the log rather than all of it, so it stays bounded
-however large the file grows: at most the last 32 MB. What is older is not in the
-answer, and `truncated` does not count it; it is still there for `grep`. The
-window grows when it has to: most of the file may be refusals or admin lines
-rather than deliveries, and a fixed window would let a scanner push every real
-delivery out of view and answer a legitimate poll with silence. It is
-deliberately outside the global rate cap, which exists to bound deliveries — a
-poll spends no upstream quota and wakes nobody's phone, and a dashboard tab
-should not be able to rate-cap the alerts it exists to display. Reads take the
-log's lock only long enough to measure the file, never for the copy, so a poll
-cannot hold up the notification the hub is trying to record.
+The read covers at most the last 32 MB of the log. What is older is not in the answer,
+and `truncated` does not count it; it is still there for `grep`. A read does not count
+towards the rate cap, and does not hold up a notification.
 
 ### `GET /openapi.json`
 
-The served OpenAPI 3.1 spec, on the public port and deliberately **unauthenticated**:
-it describes the shape of the API, which is not a secret, so an agent can be
-pointed at the base URL and discover the contract before it holds a key.
+The OpenAPI 3.1 spec, on the public port and deliberately **unauthenticated**, so an
+agent can be pointed at the base URL and discover the contract before it holds a key.
 
-Three parts are filled in per request rather than checked into the file, because
-each is a property of the deployment rather than of the API:
+Three parts are filled in per request:
 
-| Injected | Why it can't be hardcoded |
-|---|---|
-| `channels` enum | Channel ids are whatever the operator configured. Includes disabled ones — naming one is a `disabled` result, not an error |
-| `servers[0].url` | Reconstructed from `X-Forwarded-Proto`/`-Host`. A TLS-terminating proxy in front has to send the first, or an HTTPS-only hub gives an `http://` base |
-| `info.version` | Belongs to the binary, so a deployment can be identified from outside |
-
-The spec is only worth serving if it's true, so it is asserted against the real
-handler rather than reviewed by eye: `openapi_test.go` replays every example
-request through the live mux, and pins the documented field set, priority enum
-and status codes to what the code actually does. Adding a request field without
-documenting it fails the suite.
+- The configured channel ids. Disabled ones are included: naming one gives a
+  `disabled` result, not an error.
+- The version of the binary.
+- The address of the hub, from `X-Forwarded-Proto` and `-Host`. A TLS-terminating
+  proxy in front has to send the first, or an HTTPS-only hub gives an `http://`
+  address.
 
 ### `GET /docs`
 
-The browsable API reference — endpoint list, request and response schemas with
-their constraints, every documented status, and a panel that fires a real
-request against this hub.
+The same spec as a page to browse, without a key and with the channel ids too. It is
+rendered from the spec on every load, and uses no third-party script.
 
-It is **rendered from the spec on every load**, never maintained beside it. The
-page can't document an endpoint the spec lacks or omit one it has, and the
-field table is generated from the schemas rather than typed out, so a new field
-appears there the moment it appears in the contract.
-
-It is deliberately not Swagger UI, Redoc or Scalar. Those are 0.8–3.6 MB of
-vendored minified JavaScript to render an API of a few endpoints — and a docs page
-that takes a bearer key is the last place to want a third-party bundle, CDN-hosted or
-not. Server-rendering with `html/template`, already linked in for the landing
-page, adds nothing to the binary and keeps the module graph at two entries.
-
-The **Send** button is real: on a notification hub, "try it out" means an actual
-push, a line in the delivery log and one of the hourly rate cap. The panel says
-so. The key is typed per session into a password field, kept in the tab, never
-written to `localStorage` or a cookie, and sent to nothing but this hub — the
-request is same-origin and relative, so it can't follow the spec's `servers` URL
-somewhere else.
+Its **Send** button is real: it sends an actual push, writes a line in the delivery log
+and uses one of the hourly rate cap. The key you type stays in the tab. It is never
+written to `localStorage` or a cookie, and is sent to nothing but this hub.
 
 Credentials are entered here and on `/admin`, so both carry a strict
-`Content-Security-Policy`: `default-src 'none'` with a per-request nonce for the
-page's own inline script and style. Here `connect-src 'self'` is allowed as well.
-A test asserts the nonce changes between requests — a fixed one would be no
-better than `'unsafe-inline'`.
-
-Unlike `/` and `/llms.txt`, this page *does* reflect the deployment: it renders
-the spec, so it shows the configured channel ids, exactly as `/openapi.json`
-already does.
+`Content-Security-Policy`.
 
 ### `GET /` and `GET /llms.txt`
 
-Two unauthenticated descriptions of the same contract, for the readers who
-arrive without a key: a person who opened the base URL in a browser, and an
-agent handed the host and nothing else. `/` is a small self-contained HTML page
-(also served at `/index.html`); `/llms.txt` follows the
-[llms.txt convention](https://llmstxt.org) — markdown, served as `text/plain`
-so it renders wherever it's fetched rather than prompting a download.
+Two unauthenticated descriptions of the same contract: `/` (also `/index.html`) is a
+page for people, and `/llms.txt` is markdown for agents, after the
+[llms.txt convention](https://llmstxt.org). Both name the host they were reached on, so
+the `curl` example is copy-pasteable as-is.
 
-Both name the host they were reached on, so the `curl` example on the page is
-copy-pasteable as-is, and both are pinned by tests to the status codes the spec
-documents. The response contract is now written down in three places, and the
-copy nobody re-reads is the one that rots.
+**They describe the API, never the deployment behind it**: no channel ids, no caller
+ids, no ops endpoints. `/openapi.json` is the one that reflects this particular hub,
+and the one to point an agent at.
 
-**They describe the API, never the deployment behind it.** No channel ids, no
-caller ids, no ops endpoints — the two handlers are the only ones in the package
-that don't take the server, which is the cheapest way to guarantee they have
-nothing to leak. `/openapi.json` is the endpoint that *does* reflect this
-particular hub, and the one to point an agent at.
-
-The page carries `noindex`: a private hub gains nothing from being in a search
-index. Delete the meta tag if yours should be findable.
+The page carries `noindex`. Delete the meta tag if yours should be findable.
 
 ### Ops endpoints
 
@@ -877,83 +801,67 @@ who you are takes longer than 0.1 seconds to find out, the link is left out.
 
 Notes on how it treats your files, since they hold every credential you have:
 
-- **Comments survive.** Edits are line-level splices, not a decode/re-encode
-  round trip, so the annotations you left next to a parked channel stay where
-  they are. Untouched regions come back byte-identical. Enable, disable, grants,
-  rotate and revoke keep the note after the value, and in a list they add or
-  remove only the entry in question. The comment on an entry's own line goes
-  with that entry, unless another one is still on that line. A comment directly
-  above a `[table]` header belongs to that table, so deleting the one before it
-  leaves the comment alone.
-- **It cannot write a file hubbub then fails to load.** Candidates are checked
-  by the real loader before anything lands; a rejected edit shows the loader's
-  own error and leaves the file alone. Where an edit asks for confirmation, that
-  check comes first, so you are not shown a diff that cannot be applied.
+- **Comments survive.** What an edit does not touch comes back byte-identical.
+  Enable, disable, grants, rotate and revoke keep the note after the value, and in a
+  list they add or remove only the entry in question. The comment on an entry's own
+  line goes with that entry, unless another one is still on that line. A comment
+  directly above a `[table]` header belongs to that table.
+- **It cannot write a file hubbub then fails to load.** The real loader checks an edit
+  before anything is written or a confirmation is shown. A rejected edit shows the
+  loader's own error and leaves the file alone.
 - **A one-click edit changes one setting.** Enable, disable, grants, rotate and
   revoke are refused, with the file left alone, if anything but the setting they
   name would change. The page then says to edit the file by hand.
-- **A concurrent hand-edit wins.** Each page carries a content hash; if the
-  file moved underneath you the save is a `409` and your change is not applied.
-  A save that carries no hash gets the same answer.
-- **Symlinks are followed.** If `keys.toml` or `channels.toml` is a link, or lies
-  in a linked directory, a save changes the file it leads to and leaves the link
-  in place. hubbub must be able to write to that file's directory; if it cannot,
-  the save is refused and nothing changes. As with any save, the file keeps its
-  mode and then belongs to the user hubbub runs as. If hubbub was killed during a
-  save and you then point the link elsewhere before starting it again, look for a
-  leftover `.hubbub-edit-*` beside the old file: it holds credentials, and is not
-  cleaned up there.
-- **One file in trouble leaves the other editable.** You can still revoke a key
-  while `channels.toml` is unreadable, or pause a channel while `keys.toml` is.
-- **An incomplete form changes nothing.** If the connection drops partway
-  through sending one, or it is too large to read or not a form, the answer is
-  a `400`.
-- **Destructive and freeform edits show a diff first.** Nothing structural can
-  detect a lost comment — a comment has no semantics — so you get to see
-  `−40 +2` before you agree to it. The diff is masked as well: a bearer key
-  shows as its prefix and a channel credential as `••••••••`, on the unchanged
-  lines your edit sits between as much as on the changed ones.
+- **A concurrent hand-edit wins.** If the file changed since the page was loaded, the
+  save is a `409` and is not applied. So is one that does not carry the page's hash of
+  the file.
+- **Symlinks are followed.** If `keys.toml` or `channels.toml` is a link, or lies in a
+  linked directory, a save changes the file it leads to and leaves the link in place.
+  hubbub must be able to write to that file's directory, or the save is refused. As
+  with any save, the file keeps its mode and then belongs to the user hubbub runs as.
+  If hubbub was killed during a save and you then point the link elsewhere before
+  starting it again, look for a leftover `.hubbub-edit-*` beside the old file: it holds
+  credentials, and is not cleaned up there.
+- **One file in trouble leaves the other editable.**
+- **An incomplete form changes nothing.** One that was cut off, is too large or is not
+  a form gets a `400`.
+- **Destructive and freeform edits show a diff first**, so you see it if a comment
+  would be lost.
 - **A key is shown once, when it is created.** After that only a prefix. Rotate
   rather than recover.
 - **Revoke removes exactly the key you chose.** Where two keys of a caller start
   alike, the page also says which each is in the file, as in "key 2 of 3 in
   keys.toml". A commented-out key is not counted. A key with a line break or a
   NUL in the part shown has to be removed by hand.
-- **Some spellings are left to you.** The hub reads all of these, and the page
-  refuses to edit them: a channel or caller without a `[table]` header of its own
-  (such a channel is not listed either), one with a table inside it that stands
-  below it, like `[dev.defaults]` below `[dev]`, and, for the one-click edits, a
-  setting whose name is in quotes or capitals. With the inner table above,
-  deleting is refused, and the settings of a channel are not offered for editing.
-  Nor are they while `channels.toml` is not valid TOML.
-- **Credentials render masked** in the settings editor; leave the mask alone to
-  keep the value on disk. That holds if you add a comment beside it, move the
-  line or comment it out. A save is refused, with the setting or line named, if
-  a mask was altered or it is not clear which value it stands for. A block whose
-  comments make that unclear from the start is not offered for editing.
-- **A value on disk reaches the browser only if its setting is known to be
-  public.** That goes by name, and is the same in the editor and in the
-  confirmation before a change: `host`, `topic` or `channels` is shown, and a
-  setting the dashboard does not know is masked like a password unless it is
-  just `true`, `false` or empty. A public value that repeats a masked one in the
-  same block, in the comments directly above its header or in those between it
-  and the next header, is masked too; a comment with a blank line between it and
-  the header below counts for the block before only. At most the first ten
-  characters of a key are shown. Four things to know:
-  - An error from loading the file can quote a public setting that the hub could
-    not use, such as `from`, `to` or `tls`, even if its value repeats a masked
-    one.
-  - A credential inside a public setting, such as a password in `server` or
-    `args`, is not recognised.
-  - A setting or a list entry commented out on a line of its own is masked as if
-    it were live, and so is quoted text in a comment inside a masked list. If a
-    commented-out setting is not valid TOML, say for a note after its value,
-    the quoted text after its name is masked in most cases, whatever the
-    setting. Other comments are shown as written, and that includes one after a
-    live setting: in `password = "new" # was "old"`, `old` is shown. Do not keep
-    old credentials in comments.
-  - A new value you type comes back once, in the confirmation form that applies
-    it.
+- **Some spellings are left to you.** The hub reads all of these, but the page will not
+  edit them:
+  - A channel or caller without a `[table]` header of its own. Such a channel is not
+    listed either.
+  - One with a table inside it that stands below it, like `[dev.defaults]` below
+    `[dev]`. If the inner table stands above, only deleting it and editing a channel's
+    settings are refused.
+  - For the one-click edits, a setting whose name is in quotes or capitals.
+  - The settings of any channel, while `channels.toml` is not valid TOML.
+- **Credentials are masked**, in the settings editor and in the diff. Leave a mask
+  alone to keep the value on disk. That holds if you add a comment beside it, move the
+  line or comment it out. A save is refused, with the setting or line named, if a mask
+  was altered or it is not clear which value it stands for. A block whose comments make
+  that unclear from the start is not offered for editing.
+- **Only a setting known to be public is shown**, such as `host`, `topic` or
+  `channels`. One the dashboard does not know is masked, unless it is just `true`,
+  `false` or empty. So is a public value that repeats a masked one in the same block, or
+  in the comments inside it or directly above its header. A commented-out setting or
+  list entry on a line of its own is treated as if it were live, and quoted text in a
+  comment inside a masked list is masked. At most the first ten characters of a key are
+  shown. What you can still see:
+  - A credential inside a public setting, such as a password in `server` or `args`. It
+    is not recognised.
+  - Any other comment, also one after a live setting: in
+    `password = "new" # was "old"`, `old` is shown. A commented-out setting that is not
+    valid TOML is masked in most cases only. Do not keep old credentials in comments.
+  - A public setting that the hub could not use, such as `from`, `to` or `tls`, in the
+    error from loading the file, even if its value repeats a masked one.
+  - A new value you type, once, in the confirmation form that applies it.
 - **Every change is logged** to the delivery log as `kind: "admin"`, with the
   address that made it, and counted in `notify_admin_changes_total`.
 
@@ -982,10 +890,9 @@ may read the delivery log, but `recent` is granted by hand in `keys.toml`.
   written, on a full disk say, the channel gets one direct send within the
   response window and the caller is told how it ended. There is no retry and never
   a `202`. It is not sent if the channel is waiting out a rate limit, or is busy
-  until the window closes. A send that has no answer by then is cut off, so a slow
-  channel can take the alert and still be reported as `failed: outcome unknown`.
-  So can one whose connection breaks. A channel whose spool directory could never
-  be made gets no direct send. What is already queued stays queued.
+  until the window closes. A channel whose spool directory could never be made gets no
+  direct send. What is already queued stays queued. What the answer then says, and when
+  to send again, is in the [response contract](#response-contract).
 - **A channel outage is late delivery, not loss.** Messages queue through the
   outage, bounded by `queue_ttl` and `spool_cap_per_channel` (evict-oldest — fresh
   news beats stale news), and drain paced and oldest-first on recovery, apart from
@@ -1124,8 +1031,7 @@ Checklist for a real deployment:
   thing in the way: under systemd's `ProtectSystem=strict` every save fails with
   *read-only file system* until the directory is named in `ReadWritePaths=`. If
   the files are symlinks, that goes for the directory they lead to
-- `logrotate` for the delivery log, with `copytruncate` — the log descriptor is
-  held open, so rename-and-create rotation silently orphans every later line
+- `logrotate` for the delivery log, with [`copytruncate`](#operating-it)
 - The ops port bound somewhere the internet cannot reach
 - A dead-man's-switch ping target configured
 - An **encrypted off-host backup of `keys.toml` and `channels.toml`** — they are

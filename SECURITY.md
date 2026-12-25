@@ -81,10 +81,11 @@ is documented where an operator will meet it.
   characters stripped and nothing else. Posting it requires a key the operator
   issued to a machine the operator runs — the same trust that already lets a
   caller put arbitrary text in front of the operator — and the receiving mail
-  client is itself a sanitiser. Sanitising properly means parsing HTML, which
-  the standard library cannot do and which is not worth a dependency for
-  content that is already trusted. A key grants markup in the operator's inbox;
-  the README says so rather than leaving it implied.
+  client is itself a sanitiser that drops scripts and blocks remote images.
+  Sanitising properly means parsing HTML, which the standard library cannot do
+  and which is not worth a dependency for content that is already trusted. A key
+  grants markup in the operator's inbox; the README says so rather than leaving
+  it implied.
 
 - **An `exec` channel runs an operator-configured command**, which makes write
   access to `channels.toml` equivalent to code execution as the service user.
