@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -424,6 +425,161 @@ func TestRotateAddsASecondKeyAndRevokeRemovesIt(t *testing.T) {
 	}
 }
 
+// revokeForms is what each Revoke button of a caller submits, in page order.
+func revokeForms(page, caller string) (forms []url.Values) {
+	action := "/admin/callers/" + caller + "/revoke"
+	for {
+		form, ok := offered(page, action)
+		if !ok {
+			return forms
+		}
+		forms = append(forms, form)
+		_, page, _ = strings.Cut(page, `action="`+action+`"`)
+	}
+}
+
+const (
+	backupOld = "nh_backup_old_1111111111"
+	backupNew = "nh_backup_new_2222222222"
+	backupAlt = "nh_backup_alt_3333333333"
+	otherKey  = "nh_zzzzzzzzzzzzzzzzzzzz"
+)
+
+// A readable key shares its first characters, all the page shows of it, with the
+// next one its owner writes. The button has to take the key it stands beside and
+// say which that is.
+func TestRevokeTakesTheChosenKeyOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		keys        []string
+		places      []string // what each key is called beyond its prefix
+	}{
+		{"two alike", `["` + backupOld + `", "` + backupNew + `"]`, []string{backupOld, backupNew},
+			[]string{"key 1 of 2 in keys.toml", "key 2 of 2 in keys.toml"}},
+		{"two alike and another", `["` + backupOld + `", "` + otherKey + `", "` + backupNew + `"]`, []string{backupOld, otherKey, backupNew},
+			[]string{"key 1 of 3 in keys.toml", "", "key 3 of 3 in keys.toml"}},
+		// Only what the hub reads is counted, however the list is laid out.
+		{"over several lines", "[\n  # \"nh_backup_gone_00000000\",\n  \"" + backupOld + "\", # first\n\n  # \"nh_backup_past_00000000\",\n  '" + backupNew + "', \"" + backupAlt + "\",\n]",
+			[]string{backupOld, backupNew, backupAlt},
+			[]string{"key 1 of 3 in keys.toml", "key 2 of 3 in keys.toml", "key 3 of 3 in keys.toml"}},
+		{"none alike", `["` + backupOld + `", "` + otherKey + `"]`, []string{backupOld, otherKey}, []string{"", ""}},
+	} {
+		for i, chosen := range tc.keys {
+			t.Run(fmt.Sprintf("%s, %d", tc.name, i+1), func(t *testing.T) {
+				s, keysPath, _ := adminServer(t)
+				// Another caller's key looks the same too, and is no part of this.
+				const neighbour = "[nightly]\nkey = \"nh_backup_job_4444444444\"\nchannels = []\n"
+				writeFile(t, keysPath, "[backup]\nkey = "+tc.value+"\nchannels = [\"ntfy\"]\n\n"+neighbour)
+				named := prefixOf(chosen)
+				if tc.places[i] != "" {
+					named += " (" + tc.places[i] + ")"
+				}
+				show := func(rec *httptest.ResponseRecorder) string {
+					t.Helper()
+					page := html.UnescapeString(rec.Body.String())
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%d: %s", rec.Code, banner(rec))
+					}
+					for _, key := range tc.keys {
+						if strings.Contains(page, key[:keyPrefixLen+1]) {
+							t.Errorf("the page shows more than the prefix of %s", key)
+						}
+					}
+					return page
+				}
+
+				rec := adminGet(t, s, "/admin", adminEmail)
+				if page := show(rec); !strings.Contains(page, `aria-label="Revoke key `+named+` from backup"`) {
+					t.Errorf("no button for %s", named)
+				}
+				placed := 0
+				for _, place := range tc.places {
+					if place != "" {
+						placed++
+					}
+				}
+				if n := strings.Count(rec.Body.String(), `<span class="meta">key `); n != placed {
+					t.Errorf("%d keys are placed in the file, want %d", n, placed)
+				}
+				forms := revokeForms(rec.Body.String(), "backup")
+				if len(forms) != len(tc.keys) {
+					t.Fatalf("%d revoke buttons for %d keys", len(forms), len(tc.keys))
+				}
+
+				rec = adminPost(t, s, "/admin/callers/backup/revoke", adminEmail, forms[i])
+				if page := show(rec); !strings.Contains(page, "Revoke key "+named+` from "backup"?`) {
+					t.Errorf("the confirmation does not name %s", named)
+				}
+				if got := mustCaller(t, keysPath, "backup").Keys; !slices.Equal(got, tc.keys) {
+					t.Fatalf("asking changed the keys to %q", got)
+				}
+				form, ok := offered(rec.Body.String(), "/admin/callers/backup/revoke")
+				if !ok {
+					t.Fatal("nothing to confirm")
+				}
+				rec = adminPost(t, s, "/admin/callers/backup/revoke", adminEmail, form)
+				if page := show(rec); !strings.Contains(page, "Revoked key "+strings.Replace(named, "(", "(was ", 1)+` from "backup".`) {
+					t.Errorf("the notice does not name %s: %s", named, banner(rec))
+				}
+
+				want := slices.Delete(slices.Clone(tc.keys), i, i+1)
+				if got := mustCaller(t, keysPath, "backup").Keys; !slices.Equal(got, want) {
+					t.Errorf("left %q, want %q", got, want)
+				}
+				if !strings.HasSuffix(read(t, keysPath), neighbour) {
+					t.Errorf("another caller was touched:\n%s", read(t, keysPath))
+				}
+			})
+		}
+	}
+}
+
+// The form says which key twice over. Where that does not come down to one key,
+// nothing is revoked.
+func TestRevokeRefusesAKeyItCannotPlace(t *testing.T) {
+	const reload = "reload the dashboard and choose the key again"
+	for _, tc := range []struct {
+		name, prefix, position, want string // want "" is a revoke of otherKey
+	}{
+		{"prefix alone, one key", prefixOf(otherKey), "", ""},
+		{"both", prefixOf(otherKey), "3", ""},
+		{"prefix alone, two keys", prefixOf(backupOld), "", reload},
+		{"prefix alone, no key", "nh_unknown…", "", "no key starting"},
+		{"position of another key", prefixOf(otherKey), "1", reload},
+		{"position alone", "", "3", reload},
+		{"past the end", prefixOf(otherKey), "4", reload},
+		{"zero", prefixOf(backupOld), "0", reload},
+		{"negative", prefixOf(backupOld), "-1", reload},
+		{"not a number", prefixOf(backupOld), "first", reload},
+		{"neither", "", "", "no key starting"},
+	} {
+		for _, confirm := range []string{"", "1"} {
+			s, keysPath, _ := adminServer(t)
+			keys := []string{backupOld, backupNew, otherKey}
+			writeFile(t, keysPath, "[backup]\nkey = "+tomlStringArray(keys)+"\nchannels = [\"ntfy\"]\n")
+			k, _ := etags(t, s)
+			form := url.Values{"etag": {k}, "prefix": {tc.prefix}, "confirm": {confirm}}
+			if tc.position != "" {
+				form.Set("position", tc.position)
+			}
+			rec := adminPost(t, s, "/admin/callers/backup/revoke", adminEmail, form)
+			status, left := http.StatusBadRequest, keys
+			if tc.want == "" {
+				status = http.StatusOK
+				if confirm == "1" {
+					left = keys[:2]
+				}
+			}
+			if rec.Code != status || !strings.Contains(banner(rec), tc.want) {
+				t.Errorf("%s, confirm %q: %d %q, want %d %q", tc.name, confirm, rec.Code, banner(rec), status, tc.want)
+			}
+			if got := mustCaller(t, keysPath, "backup").Keys; !slices.Equal(got, left) {
+				t.Errorf("%s, confirm %q: left %q, want %q", tc.name, confirm, got, left)
+			}
+		}
+	}
+}
+
 // A caller with no key at all fails the load, which would take every other
 // caller down with it.
 func TestRevokingTheOnlyKeyIsRefused(t *testing.T) {
@@ -435,8 +591,9 @@ func TestRevokingTheOnlyKeyIsRefused(t *testing.T) {
 	if rec.Code == http.StatusOK {
 		t.Error("revoking the last key was allowed")
 	}
-	if !strings.Contains(rec.Body.String(), "only key") {
-		t.Errorf("the refusal does not explain itself: %s", rec.Body.String())
+	// The banner, since the button's tooltip says the same.
+	if !strings.Contains(banner(rec), "only key") {
+		t.Errorf("the refusal does not explain itself: %q", banner(rec))
 	}
 	if _, err := config.ParseKeys([]byte(read(t, keysPath)), "k"); err != nil {
 		t.Errorf("keys.toml was left unloadable: %v", err)

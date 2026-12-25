@@ -472,14 +472,15 @@ label.grant:has(input:checked) .paused { color: inherit; }
     <div class="keys">
       {{range .Keys}}
       <div class="keyline">
-        <code>{{.Prefix}}</code>
+        <code>{{.Prefix}}</code>{{with .Place}}<span class="meta">{{.}}</span>{{end}}
         <form method="post" action="/admin/callers/{{$caller.ID}}/revoke" class="inline">
           <input type="hidden" name="etag" value="{{$.KeysETag}}">
           <input type="hidden" name="prefix" value="{{.Prefix}}">
+          <input type="hidden" name="position" value="{{.Position}}">
           {{/* The last key cannot be revoked — the caller would fail the load and
                take every other caller down with it — so the button says so up
                front instead of offering a click that only ever returns an error. */}}
-          <button type="submit" class="btn quiet danger" aria-label="Revoke key {{.Prefix}} from {{$caller.ID}}"{{if eq (len $caller.Keys) 1}} disabled title="This is the only key {{$caller.ID}} has. Rotate first, or delete the caller."{{end}}>Revoke</button>
+          <button type="submit" class="btn quiet danger" aria-label="Revoke key {{.Label}} from {{$caller.ID}}"{{if eq (len $caller.Keys) 1}} disabled title="This is the only key {{$caller.ID}} has. Rotate first, or delete the caller."{{end}}>Revoke</button>
         </form>
       </div>
       {{end}}
