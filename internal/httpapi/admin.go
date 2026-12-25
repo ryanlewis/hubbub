@@ -232,6 +232,10 @@ type adminView struct {
 	NewKey      *newKeyView
 	Confirm     *confirmView
 	Editing     string
+
+	// live is what the channels are taken from where the text of their file does not
+	// say it: their type, their state and which there are to grant.
+	live *config.ChannelSet
 }
 
 type adminChannel struct {
@@ -335,6 +339,14 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 		Version: Version,
 		Actor:   actor(r),
 	}
+	// A save made here is shown before the store has loaded it, or the page would
+	// contradict its own notice. A hand edit is not: one caught half-way leaves channels
+	// out, and a grant whose box is missing is dropped by the next save.
+	set, ours := s.channelsOnDisk()
+	if !ours {
+		set = s.Store.Channels() // read second, as a load may have just finished
+	}
+	v.live = set
 	// Each on its own: a key has to be revocable while channels.toml is in
 	// trouble, and a channel paused while keys.toml is.
 	chErr, keyErr := s.fillChannels(v), s.fillCallers(v)
@@ -359,6 +371,19 @@ func (s *Server) renderAdmin(w http.ResponseWriter, r *http.Request, v *adminVie
 	renderPageTemplateStatus(w, tmpl, "admin.html", v, "text/html; charset=utf-8", status)
 }
 
+// channelsOnDisk is what channels.toml holds, or nil if it cannot be read or does not
+// load. ours says that the dashboard wrote it and the store is yet to load it.
+func (s *Server) channelsOnDisk() (set *config.ChannelSet, ours bool) {
+	src, _, err := s.Admin.Channels.Read()
+	if err != nil {
+		return nil, false
+	}
+	if set, err = config.ParseChannels(src, s.Admin.Channels.Path); err != nil {
+		return nil, false
+	}
+	return set, s.Store.IsLoadingChannels(src)
+}
+
 // fillChannels and fillCallers read the config files fresh, in that order. The
 // files are the source of truth for the editor — the in-memory store lags a
 // hand edit by up to two polls, and it does not retain adapter settings at all.
@@ -370,10 +395,9 @@ func (s *Server) fillChannels(v *adminView) error {
 	v.ChansETag = chETag
 	v.ChansBlank = s.refuseBlank(s.Admin.Channels, chSrc)
 
-	live := s.Store.Channels()
 	for _, id := range tomledit.IDs(chSrc) {
 		c := adminChannel{ID: id}
-		if lc, ok := live.Get(id); ok {
+		if lc, ok := v.live.Get(id); ok {
 			c.Type, c.Enabled = lc.Type, lc.Enabled
 		}
 		page, err := editorPage(chSrc, id)
@@ -408,12 +432,11 @@ func (s *Server) fillCallers(v *adminView) error {
 	if err != nil {
 		return fmt.Errorf("reading keys: %w", err)
 	}
-	live := s.Store.Channels()
 	for _, c := range ring.Callers() {
 		ac := adminCaller{ID: c.ID, Channels: c.Channels, Recent: c.Recent, Keys: s.adminKeys(c)}
-		for _, ch := range live.IDs() {
+		for _, ch := range v.live.IDs() {
 			g := adminGrant{Channel: ch, Granted: c.Permitted(ch)}
-			if lc, ok := live.Get(ch); ok {
+			if lc, ok := v.live.Get(ch); ok {
 				g.Enabled = lc.Enabled
 			}
 			ac.Grants = append(ac.Grants, g)
