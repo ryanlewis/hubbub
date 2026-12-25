@@ -40,7 +40,11 @@ func checkHeaders(t *testing.T, a *smtpAdapter, n notify.Notification) {
 		t.Fatal(err)
 	}
 	head, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+	field := ""
 	for line := range strings.SplitSeq(head, "\r\n") {
+		if name, _, ok := strings.Cut(line, ":"); ok && line[0] != ' ' {
+			field = name
+		}
 		if strings.ContainsAny(line, "\r\n") || strings.TrimSpace(line) == "" {
 			t.Errorf("not a header line: %q", line)
 		}
@@ -61,7 +65,7 @@ func checkHeaders(t *testing.T, a *smtpAdapter, n notify.Notification) {
 			if strings.HasPrefix(word, "=?") && (!strings.HasSuffix(word, "?=") || len(word) > 75) {
 				t.Errorf("a broken encoded word: %q", line)
 			}
-			if strings.HasPrefix(word, "=?") && strings.ContainsAny(word, `,;:"\\()<>[]@.`) {
+			if field == "Keywords" && strings.HasPrefix(word, "=?") && strings.ContainsAny(word, `,;:"\\()<>[]@.`) {
 				t.Errorf("an encoded word with a character a list header has a use for: %q", line)
 			}
 		}
@@ -156,6 +160,30 @@ func TestSMTPPlainHeadersStayReadable(t *testing.T) {
 	const want = "Subject: [HIGH] Backup of /srv/borg to the second disk failed: 14 files\r\n could not be read, exit 1\r\n"
 	if raw := srv.body(t); !strings.Contains(raw, want) || !strings.Contains(raw, "Keywords: borg, cron\r\n") {
 		t.Errorf("got:\n%s", raw)
+	}
+}
+
+// TestSMTPPriorityIsReadableInTheRawSubject: a mail rule may look for the prefix
+// without decoding the subject, so it stays as it is whatever the title needs.
+func TestSMTPPriorityIsReadableInTheRawSubject(t *testing.T) {
+	a := smtpTo(t, newFakeSMTP(t, smtpScript{}, nil), "")
+	for prefix, priority := range map[string]notify.Priority{"[URGENT]": notify.PriorityUrgent, "[HIGH]": notify.PriorityHigh} {
+		for _, title := range []string{
+			"Café offline", " disk full", "disk  full", "=?utf-8?q?hi?=", strings.Repeat("x", 256), strings.Repeat("漢", 85),
+		} {
+			n := mailNote()
+			n.Title, n.Priority = title, priority
+			checkHeaders(t, a, n)
+			raw, err := a.compose(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, rest, _ := strings.Cut(string(raw), "\r\nSubject: ")
+			line, _, _ := strings.Cut(rest, "\r\n")
+			if !strings.HasPrefix(strings.TrimPrefix(line, "=?utf-8?q?"), prefix) {
+				t.Errorf("title %q: the first line of the subject is %q", title, line)
+			}
+		}
 	}
 }
 

@@ -487,7 +487,7 @@ func headerText(name, s string) string {
 	b.WriteString(start)
 	used := len(name) + 2 + len(start)
 	for _, r := range s {
-		enc := encodeRune(r)
+		enc := encodeRune(r, name == "Subject")
 		if used+len(enc)+len(end) > maxHeaderLine {
 			b.WriteString(end + " " + start)
 			used = 1 + len(start)
@@ -499,12 +499,16 @@ func headerText(name, s string) string {
 	return b.String()
 }
 
-// encodeRune leaves only what RFC 2047 allows in every header. Keywords is a list,
-// and a bare comma in an encoded word would end an entry there.
-func encodeRune(r rune) string {
+// encodeRune leaves what RFC 2047 allows. In a header that is only text, that is
+// all printable ASCII but its own three signs, and mail rules rely on it: many look
+// for "[URGENT]" without decoding the subject. In any other it is less. Keywords is
+// a list, and a bare comma in an encoded word would end an entry there.
+func encodeRune(r rune, text bool) string {
 	switch {
 	case r == ' ':
 		return "_"
+	case text && r > ' ' && r <= '~' && !strings.ContainsRune("=?_", r):
+		return string(r)
 	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', strings.ContainsRune("!*+-/", r):
 		return string(r)
 	}
