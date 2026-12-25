@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,7 +142,10 @@ func (w *worker) enqueue(n notify.Notification, test bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if cnt, err := w.sp.count(); err == nil && cnt >= w.opts.CapPerChannel {
+	// A stopped worker leaves the spool over cap instead. Its channel may have a
+	// new worker by now, whose send in flight it cannot see; or the hub is
+	// stopping, and the log line an eviction owes might not get written.
+	if cnt, err := w.sp.count(); err == nil && cnt >= w.opts.CapPerChannel && w.ctx.Err() == nil {
 		// Never evict the item the worker is mid-Send on: its delivery is
 		// already under way, and settling it as "dropped" would report a
 		// failure for a message the upstream is about to accept. Nor a stuck
@@ -390,7 +394,11 @@ func (w *worker) reschedule(name string, it *Item) {
 	w.mu.Lock()
 	w.hold[name] = it.NotBefore
 	w.mu.Unlock()
-	if err := w.sp.rewrite(name, it); err != nil {
+	switch err := w.sp.rewrite(name, it); {
+	case os.IsNotExist(err):
+		slog.Warn("spool item gone while it was being sent; not queueing it again",
+			"channel", w.channelID, "file", name)
+	case err != nil:
 		slog.Error("spool rewrite failed; holding not-before in memory",
 			"channel", w.channelID, "file", name, "notBefore", it.NotBefore, "err", err)
 	}

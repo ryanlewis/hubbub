@@ -213,9 +213,9 @@ func (a *smtpAdapter) deliver(ctx context.Context, msg []byte) error {
 	// Two mechanisms because they cover different failures: the deadline ends
 	// a server that stops responding mid-conversation, and closing the socket
 	// on cancellation lets a shutdown or config reload that has waited long
-	// enough cut us off while we are blocked in a read. `raw` is captured deliberately — the TLS
-	// handshake reassigns conn, and closing the socket underneath is what we
-	// want anyway.
+	// enough cut us off while we are blocked in a read. `raw` is captured
+	// deliberately — the TLS handshake reassigns conn, and closing the socket
+	// underneath is what we want anyway.
 	raw := conn
 	defer raw.Close()
 	stop := context.AfterFunc(ctx, func() { raw.Close() })

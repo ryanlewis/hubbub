@@ -792,11 +792,17 @@ func TestCorruptItemInADisabledChannelIsSettled(t *testing.T) {
 
 func newTestEngine(t *testing.T, dir string) (*Engine, *Registry) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	return newTestEngineWith(t, testOpts(filepath.Join(dir, "spool")), testLogger(t, dir))
+}
+
+func newTestEngineWith(t *testing.T, opts Options, log *dlog.Logger) (*Engine, *Registry) {
+	t.Helper()
 	reg := NewRegistry()
-	opts := testOpts(filepath.Join(dir, "spool"))
-	return NewEngine(ctx, opts, reg, testLogger(t, dir), metrics.New()), reg
+	e := NewEngine(context.Background(), opts, reg, log, metrics.New())
+	// Not only stopped but gone: a worker still writing a retry would race the
+	// removal of the test's directory.
+	t.Cleanup(func() { e.Shutdown(5 * time.Second) })
+	return e, reg
 }
 
 // Disabling a channel pauses it and keeps the spool; removing it entirely
@@ -1227,11 +1233,9 @@ func TestShutdownWaitsForASendOnADisabledChannel(t *testing.T) {
 // still going out, find it past its TTL and report it dropped.
 func TestSweepLeavesASendThatIsFinishing(t *testing.T) {
 	dir := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	opts := testOpts(filepath.Join(dir, "spool"))
 	opts.TTL = 50 * time.Millisecond
-	e := NewEngine(ctx, opts, NewRegistry(), testLogger(t, dir), metrics.New())
+	e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
 	fa := newHeldAdapter(nil)
 	startHeldSend(t, e, fa, "r_1")
 	reload := async(func() { _ = e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: false}}) })
@@ -1259,10 +1263,8 @@ func TestShutdownNeverLosesAMessageBeingCleared(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
 			log := testLogger(t, dir)
-			e := NewEngine(ctx, testOpts(filepath.Join(dir, "spool")), NewRegistry(), log, metrics.New())
+			e, _ := newTestEngineWith(t, testOpts(filepath.Join(dir, "spool")), log)
 			fa := newHeldAdapter(nil)
 			if tc.held {
 				startHeldSend(t, e, fa, "r_held")
@@ -1344,6 +1346,21 @@ func TestPurgeSparesAChannelThatIsBack(t *testing.T) {
 				t.Errorf("%d messages queued, want the one that was waiting", n)
 			}
 		})
+		t.Run(name+" with nothing queued", func(t *testing.T) {
+			dir := t.TempDir()
+			sp, err := newSpool(filepath.Join(dir, "spool", "ch"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _ := newTestEngine(t, dir)
+			if err := e.SetChannels([]ChannelRuntime{back}); err != nil {
+				t.Fatal(err)
+			}
+			e.purgeSpool("ch")
+			if _, err := os.Stat(sp.dir); err != nil {
+				t.Errorf("the channel's spool dir was taken away, so its next alert is refused: %v", err)
+			}
+		})
 	}
 }
 
@@ -1392,5 +1409,113 @@ func TestWorkerStartedAfterShutdownClaimsNothing(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := queued(t, dir, "ch"); n != 3 || len(readLog(t, dir)) != 0 {
 		t.Errorf("%d messages queued, log %+v; want 3 and nothing", n, readLog(t, dir))
+	}
+}
+
+// A request can still be holding the worker of a channel that has since been
+// disabled and enabled again. That worker does not know what its successor is
+// sending, so it is in no position to choose what to evict.
+func TestStoppedWorkerDoesNotEvict(t *testing.T) {
+	newEngine := func(t *testing.T, dir string, limit int) *Engine {
+		opts := testOpts(filepath.Join(dir, "spool"))
+		opts.CapPerChannel = limit
+		e, _ := newTestEngineWith(t, opts, testLogger(t, dir))
+		return e
+	}
+
+	for name, tc := range map[string]struct {
+		verdict  error
+		outcomes []string
+	}{
+		"successor delivers": {nil, []string{"ok"}},
+		"successor retries":  {adapter.Retryable("gateway 503"), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			e := newEngine(t, dir, 1)
+			fa := newHeldAdapter(tc.verdict)
+			if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: fa}}); err != nil {
+				t.Fatal(err)
+			}
+			stale := e.workers["ch"]
+			if err := e.SetChannels([]ChannelRuntime{{ID: "ch"}}); err != nil {
+				t.Fatal(err)
+			}
+			startHeldSend(t, e, fa, "r_sending")
+			if err := stale.enqueue(note("r_race"), false); err != nil {
+				t.Fatal(err)
+			}
+			close(fa.release)
+			for deadline := time.Now().Add(5 * time.Second); outcomeOf(t, dir, "r_race") == ""; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the racing message was never delivered")
+				}
+			}
+			wantOutcomes(t, dir, "r_sending", tc.outcomes...)
+			wantOutcomes(t, dir, "r_race", "ok")
+		})
+	}
+
+	// The delivery log closes soon after Shutdown, so an eviction could go
+	// unrecorded.
+	t.Run("after shutdown", func(t *testing.T) {
+		dir := t.TempDir()
+		e := newEngine(t, dir, 1)
+		if err := e.SetChannels([]ChannelRuntime{{ID: "ch", Enabled: true, Adapter: &fakeAdapter{}}}); err != nil {
+			t.Fatal(err)
+		}
+		e.Shutdown(time.Second)
+		for _, id := range []string{"r_1", "r_2"} {
+			if err := e.Enqueue(note(id), "ch", false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := queued(t, dir, "ch"); n != 2 || len(readLog(t, dir)) != 0 {
+			t.Errorf("%d messages queued, log %+v; want 2 and nothing", n, readLog(t, dir))
+		}
+	})
+}
+
+// next() can have picked an item just as the worker was stopped.
+func TestStoppedWorkerStartsNoAttempt(t *testing.T) {
+	dir := t.TempDir()
+	fa := &fakeAdapter{}
+	w, _ := newTestWorker(t, dir, fa, testOpts(dir))
+	if err := w.enqueue(note("r_1"), false); err != nil {
+		t.Fatal(err)
+	}
+	name, it, _ := w.next()
+	if it == nil {
+		t.Fatal("nothing was picked")
+	}
+	w.stop()
+	w.process(name, it)
+	if len(fa.calls) != 0 {
+		t.Errorf("sent %v after the stop", fa.calls)
+	}
+	if n, _ := w.sp.count(); n != 1 {
+		t.Errorf("%d messages spooled, want it left for the next worker", n)
+	}
+}
+
+// Whoever took the file has settled the message, or is an operator who wanted it
+// gone. Writing its new not-before would queue it all over again.
+func TestRetryDoesNotBringBackAMessageThatIsGone(t *testing.T) {
+	dir := t.TempDir()
+	e, _ := newTestEngine(t, dir)
+	fa := newHeldAdapter(adapter.Retryable("gateway 503"))
+	startHeldSend(t, e, fa, "r_1")
+	sp := &spool{dir: filepath.Join(dir, "spool", "ch")}
+	names, err := sp.list()
+	if err != nil || len(names) != 1 {
+		t.Fatalf("spool holds %v (%v), want one message", names, err)
+	}
+	if _, err := sp.claim(names[0]); err != nil {
+		t.Fatal(err)
+	}
+	close(fa.release)
+	e.Shutdown(5 * time.Second)
+	if n := queued(t, dir, "ch"); n != 0 {
+		t.Error("the message is queued again")
 	}
 }

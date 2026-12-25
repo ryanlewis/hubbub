@@ -177,10 +177,10 @@ func (f *watchedFile) watch(ctx context.Context, interval time.Duration) {
 //
 // It signals rather than reloading inline, deliberately. The reload state is
 // unsynchronised, and safe only because exactly one goroutine — the file's
-// watcher — ever touches it; reloading from an HTTP handler would race those fields and
-// could run two OnChannelsChange callbacks (and so two Engine.SetChannels
-// reconciles) concurrently, which today cannot happen. Waking the owner keeps
-// that property for free.
+// watcher — ever touches it; reloading from an HTTP handler would race those
+// fields and could run two OnChannelsChange callbacks (and so two
+// Engine.SetChannels reconciles) concurrently, which today cannot happen.
+// Waking the owner keeps that property for free.
 //
 // Non-blocking: a wake-up already queued covers this caller too, and the
 // ticker is the backstop if the wake-up's read fails.
