@@ -582,10 +582,12 @@ filter the caller believes is applied.
 granted `recent = true` in [`keys.toml`](#keystoml--callers-and-permissions), or
 an operator identity on the dashboard's allowlist — so the log is also readable
 from the browser already trusted with channel credentials. A key that can only
-send gets a `403`. Every read is written to the delivery log — refusals with the
-caller id that was turned away, successful reads with the credential that was
-used and the query it ran. The response is `Cache-Control: no-store, private`,
-like the dashboard, because it is the same content in JSON.
+send gets a `403`, and so does an operator at an address
+[the dashboard](#the-dashboard) does not answer at. Every read is written to the
+delivery log — refusals with the caller id that was turned away, successful
+reads with the credential that was used and the query it ran. The response is
+`Cache-Control: no-store, private`, like the dashboard, because it is the same
+content in JSON.
 
 The read covers the tail of the log rather than all of it, so it stays bounded
 however large the file grows; older history is still there for `grep`. The
@@ -733,6 +735,20 @@ Tailscale login names, which are not always email addresses: a GitHub-backed
 tailnet's look like `you@github`. The service user needs to reach the socket,
 which `tailscaled` creates world-writable on Linux.
 
+As hardening, your identity counts only at an address that is the host's own.
+Open the dashboard at one of these, with the port if it needs one:
+
+- its IP address, or `localhost`
+- its Tailscale name, in full or just the first part: `hub.tail0123.ts.net` or
+  `hub`
+
+At any other name, such as one from your own DNS, you get a `403` that says so,
+and there is no setting to add one. The refusal is written to the delivery log.
+`tailscaled` is asked for the name on each request that uses one, so a rename
+works at once; if it does not answer, use the IP address. The same goes for
+reading [`GET /v1/recent`](#get-v1recent) as an operator, but not for bearer
+keys, which work at any address.
+
 ```toml
 [admin]
 auth = "tailscale"
@@ -850,7 +866,8 @@ process_start_time_seconds
 Delivery-log reads are counted apart from sends, and a key refused for lacking
 the `recent` grant counts as `notify_recent_reads_total{outcome="forbidden"}`
 rather than an auth failure — that counter is for spotting someone guessing
-credentials, and a dashboard configured with a send-only key is not that.
+credentials, and a dashboard configured with a send-only key is not that. An
+operator refused for the address they used counts the same way.
 
 Label values are channel ids and outcomes only — never caller ids or payload
 content.

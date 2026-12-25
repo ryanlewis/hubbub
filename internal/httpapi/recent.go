@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryanlewis/hubbub/internal/adminauth"
 	"github.com/ryanlewis/hubbub/internal/dlog"
 )
 
@@ -186,8 +188,16 @@ func (s *Server) authorizeRecent(w http.ResponseWriter, r *http.Request) (recent
 	// is only meaningful because the deployment's proxy asserts it. A hub with
 	// no [admin] block has no such identity, and falls through to the 401.
 	if s.Admin != nil {
-		if id, _, permitted := s.Admin.Guard.Identity(r); permitted {
+		id, err := s.Admin.Guard.Identity(r)
+		if err == nil {
 			return recentReader{actor: id.Email}, true
+		}
+		var wrongHost adminauth.HostError
+		if errors.As(err, &wrongHost) {
+			s.Metrics.RecentRead("forbidden")
+			s.logHostRefusal(r, "recent", id, wrongHost)
+			writeError(w, http.StatusForbidden, wrongHost.Error())
+			return recentReader{}, false
 		}
 	}
 	s.Metrics.AuthFailure()

@@ -3,6 +3,7 @@ package adminauth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -178,14 +179,14 @@ func TestProviderStatesItsDeploymentAssumption(t *testing.T) {
 func TestGuardDistinguishesAnonymousFromRefused(t *testing.T) {
 	g := guard(t, "ops@example.com")
 
-	if _, auth, perm := g.Identity(req(nil)); auth || perm {
-		t.Errorf("anonymous: authenticated=%v permitted=%v, want false/false", auth, perm)
+	if _, err := g.Identity(req(nil)); !errors.Is(err, ErrAnonymous) {
+		t.Errorf("anonymous: %v, want %v", err, ErrAnonymous)
 	}
-	if _, auth, perm := g.Identity(req(map[string]string{headerEmail: "x@y.z"})); !auth || perm {
-		t.Errorf("refused: authenticated=%v permitted=%v, want true/false", auth, perm)
+	if _, err := g.Identity(req(map[string]string{headerEmail: "x@y.z"})); !errors.Is(err, ErrNotPermitted) {
+		t.Errorf("refused: %v, want %v", err, ErrNotPermitted)
 	}
-	if _, auth, perm := g.Identity(req(map[string]string{headerEmail: "ops@example.com"})); !auth || !perm {
-		t.Errorf("allowed: authenticated=%v permitted=%v, want true/true", auth, perm)
+	if _, err := g.Identity(req(map[string]string{headerEmail: "ops@example.com"})); err != nil {
+		t.Errorf("allowed: %v", err)
 	}
 }
 

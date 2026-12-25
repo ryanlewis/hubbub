@@ -33,6 +33,10 @@ func (exeDev) Identify(r *http.Request) (Identity, bool) {
 	return Identity{Email: email, UserID: strings.TrimSpace(r.Header.Get(headerUserID))}, true
 }
 
+// RefuseHost refuses none: the proxy that vouches for the identity also decides
+// which names reach the hub.
+func (exeDev) RefuseHost(*http.Request) string { return "" }
+
 // LoginURL bounces an anonymous browser through the proxy's login flow. On a
 // public proxy the request reaches this process unauthenticated, so making
 // that round trip happen is the application's job.

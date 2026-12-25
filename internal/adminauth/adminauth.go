@@ -3,8 +3,8 @@
 // The provider is a seam rather than a hardcoded integration: hubbub's core is
 // platform-agnostic, and "who is allowed to change key permissions" is exactly
 // the sort of question whose answer is a property of where the hub is
-// deployed. exe-dev is the first — and so far only — provider; a second one is
-// a file in this package, not a change to any handler.
+// deployed. exe-dev and tailscale are the ones there are; another is a file in
+// this package, not a change to any handler.
 //
 // There is deliberately no rolled login here. No passwords, no sessions, no
 // cookies, no reset flow: the deployment already has an identity system in
@@ -13,6 +13,7 @@ package adminauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -31,6 +32,10 @@ type Provider interface {
 	// Identify returns the caller's identity, or false if the request carries
 	// none. It must never fabricate one.
 	Identify(r *http.Request) (Identity, bool)
+	// RefuseHost says why an identity does not count on a request addressed to
+	// this Host, or "" if it does. The text is for the operator who is refused,
+	// so it says where to go instead. It never repeats the Host.
+	RefuseHost(r *http.Request) string
 	// LoginURL is where an anonymous browser is sent to acquire an identity.
 	// returnPath is where it should land afterwards. "" means the provider has
 	// no login flow to send anyone to, and the request is refused instead.
@@ -76,6 +81,9 @@ type Guard struct {
 	allowed map[string]struct{}
 	// Denied, if set, renders the 403 body. Left nil in tests.
 	Denied func(w http.ResponseWriter, r *http.Request, email string)
+	// HostRefused, if set, is told of a request that Protect refused for its
+	// Host, so that it can be logged.
+	HostRefused func(r *http.Request, id Identity, err HostError)
 }
 
 // NewGuard builds a Guard over an allowlist.
@@ -112,15 +120,37 @@ func (g *Guard) Permits(email string) bool {
 	return ok
 }
 
-// Identity returns the authenticated, allowlisted identity for a request.
-// The second result distinguishes "nobody is logged in" (redirect them) from
-// "somebody is logged in but not permitted" (tell them who they are).
-func (g *Guard) Identity(r *http.Request) (id Identity, authenticated, permitted bool) {
-	id, authenticated = g.Provider.Identify(r)
-	if !authenticated {
-		return Identity{}, false, false
+// Why Identity lets nobody in. They are apart because the answers are: an
+// anonymous visitor is sent to log in, and one who is logged in but not
+// permitted is told who they are. The third is a HostError.
+var (
+	ErrAnonymous    = errors.New("no identity on this request")
+	ErrNotPermitted = errors.New("not on the allowlist")
+)
+
+// HostError is a provider's reason for not counting an identity on a request
+// for the Host it was addressed to.
+type HostError string
+
+func (e HostError) Error() string { return string(e) }
+
+// Identity returns the authenticated, allowlisted identity for a request. With
+// an error nobody is let in, and the identity is only who was refused.
+//
+// The Host comes last: it can take the provider a lookup, and anyone who is not
+// an operator gets the answer they would get at any other address.
+func (g *Guard) Identity(r *http.Request) (Identity, error) {
+	id, ok := g.Provider.Identify(r)
+	if !ok {
+		return Identity{}, ErrAnonymous
 	}
-	return id, true, g.Permits(id.Email)
+	if !g.Permits(id.Email) {
+		return id, ErrNotPermitted
+	}
+	if reason := g.Provider.RefuseHost(r); reason != "" {
+		return id, HostError(reason)
+	}
+	return id, nil
 }
 
 type contextKey struct{}
@@ -140,19 +170,25 @@ func FromContext(ctx context.Context) (Identity, bool) {
 // the one it verified; see FromContext.
 func (g *Guard) Protect(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, authenticated, permitted := g.Identity(r)
+		id, err := g.Identity(r)
+		var wrongHost HostError
 		switch {
-		case !authenticated && g.Provider.LoginURL(r.URL.EscapedPath()) == "":
+		case errors.Is(err, ErrAnonymous) && g.Provider.LoginURL(r.URL.EscapedPath()) == "":
 			// Nowhere to send them. Redirecting to the page itself would loop,
 			// and the way in (joining a network, say) is outside this hub.
 			http.Error(w, "no identity on this request; this dashboard has no login page to send you to", http.StatusForbidden)
-		case !authenticated:
+		case errors.Is(err, ErrAnonymous):
 			// A redirect, not a 401: the visitor is a browser that can go and
 			// get an identity. Only the path is echoed back into the login
 			// URL — never the query, which is where a hostile link would put
 			// its payload.
 			http.Redirect(w, r, g.Provider.LoginURL(r.URL.EscapedPath()), http.StatusFound)
-		case !permitted:
+		case errors.As(err, &wrongHost):
+			if g.HostRefused != nil {
+				g.HostRefused(r, id, wrongHost)
+			}
+			http.Error(w, wrongHost.Error(), http.StatusForbidden)
+		case err != nil:
 			// Name the address that was refused. A blank wall here is
 			// genuinely hard to diagnose: the usual cause is being logged in
 			// as the wrong one of your own accounts, and you cannot tell that
