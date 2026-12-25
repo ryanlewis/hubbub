@@ -428,3 +428,47 @@ func TestRateLimiterZeroCapDoesNotPanic(t *testing.T) {
 		}
 	}
 }
+
+// Once the outbox has stopped there is nothing left to wait for. A request that
+// sat out a long response window anyway could outlast the hub, and any outcome
+// it had already been handed would go with it, unlogged.
+func TestShutdownAnswersWaitingRequests(t *testing.T) {
+	tried := make(chan struct{}, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tried <- struct{}{}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer up.Close()
+	dir := t.TempDir()
+	s := newTestServerWithKeys(t, dir, up.URL, "", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\n")
+	s.Window = 30 * time.Second
+	mux := s.PublicMux()
+
+	answered := make(chan int, 2)
+	send := func() {
+		rec, _ := post(t, mux, "/v1/notify", devKey, `{"title":"hi","message":"there"}`)
+		answered <- rec.Code
+	}
+	go send()
+	<-tried
+	s.Engine.Shutdown(5 * time.Second)
+	go send() // still accepted, for the next start to deliver
+
+	for range 2 {
+		select {
+		case code := <-answered:
+			if code != http.StatusAccepted {
+				t.Errorf("status = %d, want 202", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a request is still waiting for an outcome that cannot arrive")
+		}
+	}
+	if len(tried) != 0 {
+		t.Error("something was sent after shutdown")
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "spool", "ntfy", "*.json"))
+	if err != nil || len(files) != 2 {
+		t.Errorf("%d messages spooled (%v), want both", len(files), err)
+	}
+}

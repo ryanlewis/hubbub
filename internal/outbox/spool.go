@@ -58,7 +58,16 @@ func (s *spool) put(it *Item) error {
 
 // rewrite persists updated attempt state under the SAME name, keeping the
 // item's queue position (write tmp, rename over).
+//
+// It refuses a file that is gone: whoever took it has settled the message, or is
+// an operator who wanted it off the queue, and the rename would put it back.
+// There is no rename that insists on a target, so a claim landing between the
+// check and the rename still loses. Nothing in the hub claims an item that a
+// worker is sending, so that leaves only a hand on the spool.
 func (s *spool) rewrite(name string, it *Item) error {
+	if _, err := os.Lstat(filepath.Join(s.dir, name)); os.IsNotExist(err) {
+		return err
+	}
 	return s.write(name, it)
 }
 

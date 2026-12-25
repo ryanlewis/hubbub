@@ -18,6 +18,9 @@ Group=hubbub
 ExecStart=/opt/hubbub/bin/hubbub -config /etc/hubbub/hubbub.toml
 Restart=always
 RestartSec=2s
+# Signal only hubbub on stop. The default also signals an exec channel's script,
+# killing a send that hubbub is waiting to see finish.
+KillMode=mixed
 
 # The spool and delivery log live here; 0700 because the log holds every
 # caller's notification content.

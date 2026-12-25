@@ -63,6 +63,19 @@ func buildAdmin(cfg *config.Config) (*httpapi.Admin, error) {
 	}, nil
 }
 
+// maxShutdownGrace keeps the whole shutdown inside what a supervisor allows
+// before it kills the process: 90s by default under systemd, 45s on some
+// distributions.
+const maxShutdownGrace = 30 * time.Second
+
+// shutdownGrace is how long a stopping hub gives a send that is under way. Less
+// than attempt_timeout would cut off one that was still inside its limit, and
+// its message would go out a second time at the next start. The extra second is
+// for the worker to record the outcome.
+func shutdownGrace(attemptTimeout time.Duration) time.Duration {
+	return min(attemptTimeout+time.Second, maxShutdownGrace)
+}
+
 func run(configPath string) error {
 	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
@@ -93,10 +106,12 @@ func run(configPath string) error {
 		DrainPace:      cfg.DrainPace.Duration,
 		AttemptTimeout: cfg.AttemptTimeout.Duration,
 	}, reg, logger, m)
-	// Deferred, not called at the bottom: an early return via errCh has to
-	// drain the workers too. LIFO puts this ahead of logger.Close() above, so
-	// a delivery settling in the shutdown window still gets its terminal line.
-	defer engine.Shutdown(5 * time.Second)
+	// Deferred as well as called at the bottom: a return before the listeners
+	// are up has to drain the workers too. LIFO puts this ahead of
+	// logger.Close() above, so a delivery settling in the shutdown window still
+	// gets its terminal line.
+	grace := shutdownGrace(cfg.AttemptTimeout.Duration)
+	defer engine.Shutdown(grace)
 
 	// Every channel goes to the engine, disabled ones included: it has to tell
 	// a paused channel (keep its spool) from a removed one (settle the backlog
@@ -119,7 +134,11 @@ func run(configPath string) error {
 	if err := syncWorkers(store.Channels()); err != nil {
 		return fmt.Errorf("outbox: %w", err)
 	}
-	go store.Watch(ctx, 2*time.Second)
+	// Not on ctx: the listeners go on answering while the last sends finish, and
+	// have to do so by the config as it is now.
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	defer stopWatch()
+	go store.Watch(watchCtx, 2*time.Second)
 
 	srv := &httpapi.Server{
 		Store:   store,
@@ -201,18 +220,23 @@ func run(configPath string) error {
 		slog.Warn("no dead-man heartbeat configured: nothing will notice if this hub, its VM or its outbound path dies — set heartbeat.url")
 	}
 
+	var runErr error
 	select {
 	case <-ctx.Done():
 		slog.Info("shutting down")
-	case err := <-errCh:
-		return err
+	case runErr = <-errCh:
 	}
 
+	// The outbox first, with the listeners still up. A send can take the whole
+	// grace to finish, and an alert that arrives meanwhile is spooled for the
+	// next start, where a closed port would have turned it away. The listeners
+	// then have nothing slow left to wait for.
+	engine.Shutdown(grace)
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = public.Shutdown(shutCtx)
 	if ops != nil {
 		_ = ops.Shutdown(shutCtx)
 	}
-	return nil
+	return runErr
 }

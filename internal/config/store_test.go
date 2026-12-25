@@ -50,6 +50,19 @@ func (r *reloadRig) poll(n int) {
 	}
 }
 
+// pollOnce is one tick of both files' watchers.
+func (s *Store) pollOnce() {
+	s.keysFile.check(true)
+	s.channelsFile.check(true)
+}
+
+// loadSaved is a dashboard wake-up reaching both. Only the file that was saved
+// is woken in fact, so what this shows of the other is stricter than needed.
+func (s *Store) loadSaved() {
+	s.keysFile.check(false)
+	s.channelsFile.check(false)
+}
+
 func (r *reloadRig) accepts(key string) bool {
 	_, ok := r.Keyring().Lookup(key)
 	return ok
@@ -361,6 +374,31 @@ func TestWatchLoadsADashboardSaveBetweenPolls(t *testing.T) {
 	for deadline := time.Now().Add(5 * time.Second); r.accepts(keyA); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the save never loaded")
+		}
+	}
+}
+
+// Applying a channel change waits for a retiring channel's last send. A key
+// revoked meanwhile must not wait with it.
+func TestRevokeIsNotHeldUpByAChannelReload(t *testing.T) {
+	r := newReloadRig(t)
+	reloading, release := make(chan struct{}), make(chan struct{})
+	r.OnChannelsChange = func(*ChannelSet) { close(reloading); <-release }
+	defer close(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Watch(ctx, 10*time.Millisecond)
+
+	write(t, r.chansPath, chansNtfy)
+	select {
+	case <-reloading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the channel change never loaded")
+	}
+	write(t, r.keysPath, keysB)
+	for deadline := time.Now().Add(5 * time.Second); r.accepts(keyA); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the revoked key still authenticates while a channel reload is waiting")
 		}
 	}
 }

@@ -321,22 +321,26 @@ func (s *Server) dispatch(n notify.Notification, targets []string, test bool) ma
 		case o := <-outcomes:
 			results[o.Channel] = o.Status
 			pending--
+			continue
 		case <-timer.C:
-			// Window closed: deregister the rest; whatever resolved in the
-			// race gets drained below, the rest settle in the log.
-			s.Reg.Cancel(n.RequestID, enqueued)
-			for {
-				select {
-				case o := <-outcomes:
-					results[o.Channel] = o.Status
-				default:
-					for _, id := range enqueued {
-						if _, done := results[id]; !done {
-							results[id] = "queued"
-						}
+		case <-s.Engine.Drained():
+			// Shutting down, and the last send is over: nothing more can arrive.
+			// Sitting out the window could outlast the listener's own drain.
+		}
+		// Window closed: deregister the rest; whatever resolved in the race gets
+		// drained below, the rest settle in the log.
+		s.Reg.Cancel(n.RequestID, enqueued)
+		for {
+			select {
+			case o := <-outcomes:
+				results[o.Channel] = o.Status
+			default:
+				for _, id := range enqueued {
+					if _, done := results[id]; !done {
+						results[id] = "queued"
 					}
-					return results
 				}
+				return results
 			}
 		}
 	}
