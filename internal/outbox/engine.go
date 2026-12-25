@@ -460,7 +460,9 @@ func (e *Engine) expireSpool(id string) {
 	}
 }
 
-var ErrNoWorker = errors.New("channel has no running worker")
+// ErrNoWorker says "not queued" because callers go by those words to send an alert
+// again. It is not ErrNotQueued: without a worker there is nobody to send directly.
+var ErrNoWorker = errors.New("not queued, and not sent: the channel has no running worker")
 
 // Enqueue spools a notification for one channel and wakes its worker.
 // Callers must register a waiter first (Registry.Add) if they intend to
