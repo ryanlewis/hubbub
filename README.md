@@ -312,7 +312,8 @@ server puts off the whole mail with a `4xx`.
 
 Two kinds of server need the list split into several channels. One that takes only
 so many addresses per mail refuses the rest each time, so they never get anything.
-One that hangs up when it refuses an address still stops the mail for all of them.
+One that hangs up when it refuses an address still stops the mail for all of them,
+as if it had refused them all.
 
 When the mail went out to the others, each refused address is logged on stderr with
 the server's reason, and named nowhere else. The mail also counts in
