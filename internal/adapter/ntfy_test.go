@@ -69,19 +69,45 @@ func TestNtfySendOK(t *testing.T) {
 	}
 }
 
+// Urgent is the one that gets through a phone's do-not-disturb. And a server that
+// takes anybody's messages can still refuse a header with an empty token.
+func TestNtfySendsUrgentWithoutAToken(t *testing.T) {
+	var got struct{ Priority int }
+	var auth []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Values("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&got)
+	}))
+	defer ts.Close()
+
+	a, n := ntfyFor(t, ts.URL), note()
+	a.(*ntfyAdapter).token = ""
+	n.Priority = notify.PriorityUrgent
+	if err := a.Send(context.Background(), n); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got.Priority != 5 || len(auth) != 0 {
+		t.Errorf("priority %d, Authorization %q; want 5 and no header", got.Priority, auth)
+	}
+}
+
 func TestNtfyClassification(t *testing.T) {
 	for _, tc := range []struct {
 		status int
 		kind   Kind
+		after  string
+		wait   time.Duration
 	}{
-		{429, KindRateLimited},
-		{500, KindRetryable},
-		{400, KindPermanent},
-		{403, KindPermanent},
+		{429, KindRateLimited, "120", 2 * time.Minute},
+		{429, KindRateLimited, "", 30 * time.Second},
+		{500, KindRetryable, "", 0},
+		{400, KindPermanent, "", 0},
+		{403, KindPermanent, "", 0},
+		{304, KindPermanent, "", 0}, // nowhere to go to, so no redirect, but not delivered
 	} {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if tc.status == 429 {
-				w.Header().Set("Retry-After", "120")
+			if tc.after != "" {
+				w.Header().Set("Retry-After", tc.after)
 			}
 			w.WriteHeader(tc.status)
 		}))
@@ -94,11 +120,8 @@ func TestNtfyClassification(t *testing.T) {
 		if se.Kind != tc.kind {
 			t.Errorf("status %d: kind = %v, want %v", tc.status, se.Kind, tc.kind)
 		}
-		if tc.status == 429 {
-			d := time.Until(se.NotBefore)
-			if d < 110*time.Second || d > 130*time.Second {
-				t.Errorf("429 NotBefore in %v, want ~120s", d)
-			}
+		if d := time.Until(se.NotBefore); tc.wait > 0 && (d < tc.wait-10*time.Second || d > tc.wait) {
+			t.Errorf("status %d: NotBefore in %v, want ~%v", tc.status, d, tc.wait)
 		}
 	}
 }

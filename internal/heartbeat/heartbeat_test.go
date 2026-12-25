@@ -2,9 +2,12 @@ package heartbeat
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -44,4 +47,38 @@ func TestSelfProbeRequiresOK(t *testing.T) {
 	if p.selfProbe(context.Background(), srv.Client()) {
 		t.Error("a non-200 /health must withhold the ping")
 	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Two failures on the way, and neither may end it: a hub that recovers has to go back
+// to pinging, or the switch fires for good.
+func TestRunPingsOnlyWhileTheHubAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type answer struct {
+			host   string
+			status int
+		}
+		var got []answer
+		script := []answer{{"hub", 503}, {"hub", 200}, {"switch", 500}, {"hub", 200}, {"switch", 200}}
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		p := &Pinger{SelfURL: "http://hub/health", TargetURL: "http://switch/", Interval: time.Minute}
+		p.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			if len(got) == len(script) {
+				return nil, errors.New("one request too many")
+			}
+			a := answer{r.URL.Host, script[len(got)].status}
+			got = append(got, a)
+			return &http.Response{StatusCode: a.status, Body: http.NoBody, Request: r}, nil
+		})}
+		go p.Run(ctx)
+		time.Sleep(3 * p.Interval)
+		synctest.Wait()
+		if !slices.Equal(got, script) {
+			t.Errorf("asked %v, want %v", got, script)
+		}
+	})
 }

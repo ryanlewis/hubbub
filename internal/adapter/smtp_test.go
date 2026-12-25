@@ -238,7 +238,10 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			var body strings.Builder
 			for {
 				l, err := br.ReadString('\n')
-				if err != nil || s.script.replies["TEXT"] == smtpDrop {
+				if s.script.replies["TEXT"] == smtpHang {
+					<-s.done // and read nothing more, as with a full disk
+				}
+				if err != nil || s.script.replies["TEXT"] != "" {
 					return
 				}
 				if l == ".\r\n" || l == ".\n" {
@@ -462,6 +465,10 @@ func TestSMTPSendsBothAlternatives(t *testing.T) {
 		t.Errorf("html/template refused to interpolate a value:\n%s", html)
 	}
 
+	// A mail that went out hours late must not look like something that just happened.
+	if sent, err := hdr.Date(); err != nil || !sent.Equal(mailNote().CreatedAt) {
+		t.Errorf("Date = %v (%v), want when the hub got the alert", sent, err)
+	}
 	if got := hdr.Get("From"); got != `"hubbub" <hub@example.test>` {
 		t.Errorf("From = %q", got)
 	}
@@ -651,30 +658,54 @@ func TestSMTPClassifiesReplyCodes(t *testing.T) {
 // localhost, which is exactly where these tests run — so this drives a real
 // STARTTLS upgrade and checks the ordering directly rather than trusting it.
 func TestSMTPSendsCredentialsOnlyOverTLS(t *testing.T) {
-	serverTLS, clientTLS := selfSignedTLS(t)
-	srv := newFakeSMTP(t, smtpScript{}, serverTLS)
+	// The sender's address is the login unless the config names another.
+	for login, extra := range map[string]string{"hub-login": "username = \"hub-login\"\n", "hub@example.test": ""} {
+		serverTLS, clientTLS := selfSignedTLS(t)
+		srv := newFakeSMTP(t, smtpScript{}, serverTLS)
 
-	a := smtpTLSTo(t, srv, clientTLS, "")
-	if err := a.Send(context.Background(), mailNote()); err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	srv.settled()
+		a := buildSMTP(t, srv, tlsSTARTTLS, "password = \"app-specific-pw\"\n"+extra, clientTLS)
+		if err := a.Send(context.Background(), mailNote()); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		srv.settled()
 
-	srv.mu.Lock()
-	payload, overTLS := srv.authPayload, srv.authOverTLS
-	srv.mu.Unlock()
+		srv.mu.Lock()
+		payload, overTLS := srv.authPayload, srv.authOverTLS
+		srv.mu.Unlock()
 
-	if !overTLS {
-		t.Error("credentials were sent before the connection was encrypted")
+		if !overTLS {
+			t.Error("credentials were sent before the connection was encrypted")
+		}
+		raw, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			t.Fatalf("AUTH payload is not base64: %q", payload)
+		}
+		// RFC 4616: an authorisation identity, the authentication identity and the
+		// password, NUL-separated.
+		if want := "\x00" + login + "\x00app-specific-pw"; string(raw) != want {
+			t.Errorf("AUTH payload = %q, want %q", raw, want)
+		}
 	}
-	raw, err := base64.StdEncoding.DecodeString(payload)
-	if err != nil {
-		t.Fatalf("AUTH payload is not base64: %q", payload)
-	}
-	// RFC 4616: an authorisation identity, the authentication identity and the
-	// password, NUL-separated.
-	if want := "\x00hub@example.test\x00app-specific-pw"; string(raw) != want {
-		t.Errorf("AUTH payload = %q, want %q", raw, want)
+}
+
+// buildSMTP's nil leaves the adapter with the TLS settings that a real channel gets,
+// and those have no reason to trust this server.
+func TestSMTPSendsNothingToAServerItCannotVerify(t *testing.T) {
+	for _, mode := range []string{tlsSTARTTLS, tlsImplicit} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			serverTLS, _ := selfSignedTLS(t)
+			srv := newFakeSMTP(t, smtpScript{implicit: mode == tlsImplicit}, serverTLS)
+			err := buildSMTP(t, srv, mode, "password = \"app-specific-pw\"\n", nil).Send(context.Background(), mailNote())
+			wantUndelivered(t, err, true)
+			if !strings.Contains(err.Error(), "certificate") {
+				t.Errorf("err = %v, want it to be about the certificate", err)
+			}
+			srv.settled()
+			if srv.authPayload != "" || srv.mailFrom != "" || srv.data != "" {
+				t.Error("the server was given a password or mail")
+			}
+		})
 	}
 }
 
@@ -859,6 +890,9 @@ func TestSMTPDefaultsFollowThePort(t *testing.T) {
 			}
 			if a.addr != tc.wantAddr {
 				t.Errorf("addr = %q, want %q", a.addr, tc.wantAddr)
+			}
+			if a.confirm != time.Minute {
+				t.Errorf("waits %v for a confirmation, want the minute the README gives", a.confirm)
 			}
 		})
 	}

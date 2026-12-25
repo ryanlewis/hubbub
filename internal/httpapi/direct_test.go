@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,9 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ryanlewis/hubbub/internal/dlog"
+	"github.com/ryanlewis/hubbub/internal/notify"
+	"github.com/ryanlewis/hubbub/internal/outbox"
 )
 
 // unwritable is a server whose spools take nothing, as on a full disk. The function
@@ -189,6 +194,10 @@ func TestQueuedAlertIsSettledInTheLog(t *testing.T) {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(log), `"kind":"terminal"`) {
+			lines := readLog(t, filepath.Join(dir, "keys.toml"))
+			if last := lines[len(lines)-1]; last["callerId"] != "dev" {
+				t.Errorf("the line that settles it does not name its sender: %v", last)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -287,4 +296,58 @@ func TestOnlyTheChannelThatCannotQueueSendsDirectly(t *testing.T) {
 	if rec.Code != 207 || chs["a"] != "ok" || chs["b"] != "queued" {
 		t.Errorf("answered %d %v, want 207 with a ok and b queued", rec.Code, chs)
 	}
+}
+
+// The outbox can lack a channel that the config has, for as long as a reload takes.
+// Nothing holds the alert then, so the sender has to hear that it is on its own.
+func TestAlertForAChannelWithoutAWorkerIsNotCalledQueued(t *testing.T) {
+	s := newTestServer(t, "http://unused.invalid", "")
+	if err := s.Engine.SetChannels(nil); err != nil {
+		t.Fatal(err)
+	}
+	rec, body := post(t, s.PublicMux(), "/v1/notify", devKey, alert)
+	if got := ntfyStatus(t, body); rec.Code != http.StatusBadGateway || !strings.HasPrefix(got, "failed: not queued") {
+		t.Errorf("answered %d %q, want 502 and failed: not queued", rec.Code, got)
+	}
+}
+
+type sendFunc func(context.Context, notify.Notification) error
+
+func (f sendFunc) Send(ctx context.Context, n notify.Notification) error { return f(ctx, n) }
+
+// A send that finishes as the window closes can go either way, but not both and not
+// neither: "queued" is a promise that the log settles, and any other answer is the
+// only record there is.
+func TestSendThatFinishesAsTheWindowClosesIsReportedOnce(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestServerWithKeys(t, dir, "http://unused.invalid", "", "[dev]\nkey = \""+devKey+"\"\nchannels = [\"ntfy\"]\n")
+		s.Rate = NewRateLimiter(0, time.Hour) // no cap
+		if err := s.Engine.SetChannels([]outbox.ChannelRuntime{{ID: "ntfy", Enabled: true, Adapter: sendFunc(
+			func(context.Context, notify.Notification) error { time.Sleep(s.Window); return nil })}}); err != nil {
+			t.Fatal(err)
+		}
+		queued := map[any]bool{}
+		for range 200 {
+			rec, body := post(t, s.PublicMux(), "/v1/notify", devKey, alert)
+			switch rec.Code {
+			case http.StatusAccepted:
+				queued[body["requestId"]] = true
+			case http.StatusOK:
+			default:
+				t.Fatalf("answered %d %v", rec.Code, body)
+			}
+			time.Sleep(time.Second) // past the pause between two sends
+		}
+		settled := map[any]bool{}
+		for _, l := range readLog(t, filepath.Join(dir, "keys.toml")) {
+			if l["kind"] == "terminal" {
+				settled[l["requestId"]] = true
+			}
+		}
+		if !maps.Equal(queued, settled) {
+			t.Errorf("%d answered as queued, %d settled in the log", len(queued), len(settled))
+		}
+		s.Engine.Shutdown(time.Second)
+	})
 }
