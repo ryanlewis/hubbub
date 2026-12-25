@@ -47,6 +47,7 @@ func FuzzSpoolFile(f *testing.F) {
 		{"0-00000946684800000000-r_1", attempted + `"notBefore":"2000-01-01T00:01:00Z","attemptedAt":"2000-01-01T00:00:00Z","parkedUntil":"2000-01-01T00:02:00Z","refusals":3,"enqueuedAt":"2000-01-01T00:00:00Z"}`},
 		{"1-1-r_1", attempted + `"enqueuedAt":"1999-01-01T00:00:00Z"}`},
 		{"1-00000946684800000000-r_1", ""}, {"1-00000946684800000000-r_1", "{"}, {"1-x-r_1", "\x00\xff"}, {"notes", "[]"}, {"1-2-\xff\n", "nope"},
+		{"1-1-r_1", "{}"}, {"1-1-r_1", "null"},
 	} {
 		for verdict := range byte(3) {
 			f.Add(seed.name, []byte(seed.data), verdict)

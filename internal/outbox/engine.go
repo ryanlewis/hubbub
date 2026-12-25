@@ -284,7 +284,7 @@ func (e *Engine) purgeSpool(id string) {
 	for _, name := range names {
 		reqID, callerID := requestIDFromName(name), ""
 		if it, err := sp.load(name); err == nil {
-			reqID, callerID = it.Notification.RequestID, it.Notification.CallerID
+			reqID, callerID = requestIDOf(name, it), it.Notification.CallerID
 		}
 		claimed, err := e.dropSpooled(sp, id, name, e.orphanLocked, reqID, callerID, status, "removed")
 		if err != nil {
@@ -451,7 +451,7 @@ func (e *Engine) expireSpool(id string) {
 		if time.Since(it.EnqueuedAt) <= e.opts.TTL {
 			continue
 		}
-		if claimed, err := e.dropSpooled(sp, id, name, e.unownedLocked, it.Notification.RequestID, it.Notification.CallerID, "dropped: expired", "expired"); err == nil && claimed {
+		if claimed, err := e.dropSpooled(sp, id, name, e.unownedLocked, requestIDOf(name, it), it.Notification.CallerID, "dropped: expired", "expired"); err == nil && claimed {
 			expired++
 		}
 	}
