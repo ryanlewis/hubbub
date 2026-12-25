@@ -333,12 +333,42 @@ func TestHeaderVariants(t *testing.T) {
 // once decoded but mean entirely different things. Confusing them would let an
 // edit land on the wrong entity.
 func TestQuotedIDIsNotASubTable(t *testing.T) {
-	sub := []byte("[ops]\na = 1\n\n[ops.team]\nb = 2\n")
-	if _, err := Block(sub, "ops.team"); !errors.Is(err, ErrUnsupported) {
-		t.Errorf("sub-table header: err = %v, want ErrUnsupported", err)
+	for _, sub := range []string{"[ops.team]", "[ops.\"team\"]", "[ \"ops\" . team ]", "['ops'.team]", "[[ops.team]]"} {
+		src := []byte("[ops]\na = 1\n\n" + sub + "\nb = 2\n")
+		if _, err := Block(src, "ops.team"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: err = %v, want ErrNotFound", sub, err)
+		}
+		if _, err := Block(src, "ops"); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("parent of %s: err = %v, want ErrUnsupported", sub, err)
+		}
+		if ids := IDs(src); !slices.Equal(ids, []string{"ops"}) {
+			t.Errorf("%s: IDs = %q", sub, ids)
+		}
 	}
-	if _, err := Block(sub, "ops"); !errors.Is(err, ErrUnsupported) {
-		t.Errorf("parent of a sub-table: err = %v, want ErrUnsupported", err)
+
+	src := []byte("[ops]\na = 1\n\n[\"ops.team\"]\nb = 2\n\n[ops-team.x]\nc = 3\n")
+	for id, want := range map[string]string{"ops": "[ops]\na = 1\n", "ops.team": "[\"ops.team\"]\nb = 2\n"} {
+		if got, err := Block(src, id); err != nil || string(got) != want {
+			t.Errorf("%s: %q, %v", id, got, err)
+		}
+	}
+}
+
+// Every header the parser reads has to end the block above it, or an edit there
+// takes in the next table's settings.
+func TestEveryHeaderEndsTheBlockAbove(t *testing.T) {
+	for _, header := range []string{
+		"[y]", "[\"y\"]", "['y']", "[ y ]", "[\"y\".z]", "['y'.z]", "[y.\"z\"]", "[\"\"]", "['']", "[['']]", "[[\"\"]]",
+		"[[ y ]]", "[[\"y\".z]] # note", "[\"a]b\"]", "['a\"b']", "[\"a#b\"]", "[\"y\\u002ez\"]",
+	} {
+		src := []byte("[x]\na = 1\n" + header + "\nb = 2\n")
+		var discard map[string]any
+		if _, err := toml.Decode(string(src), &discard); err != nil {
+			t.Fatalf("%s: %v", header, err)
+		}
+		if got, err := Block(src, "x"); err != nil || string(got) != "[x]\na = 1\n" {
+			t.Errorf("%s: %q, %v", header, got, err)
+		}
 	}
 }
 

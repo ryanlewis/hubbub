@@ -20,6 +20,7 @@ import (
 	"github.com/ryanlewis/hubbub/internal/confedit"
 	"github.com/ryanlewis/hubbub/internal/config"
 	"github.com/ryanlewis/hubbub/internal/dlog"
+	"github.com/ryanlewis/hubbub/internal/notify"
 	"github.com/ryanlewis/hubbub/internal/tomledit"
 )
 
@@ -424,11 +425,13 @@ func (s *Server) fillCallers(v *adminView) error {
 	return nil
 }
 
+// prefixOf is cut between characters: half of one does not come back from a
+// browser as it was sent, and the forms name a key by its prefix.
 func prefixOf(key string) string {
 	if len(key) <= keyPrefixLen {
 		return key
 	}
-	return key[:keyPrefixLen] + "…"
+	return notify.TruncateBytes(key, keyPrefixLen, "") + "…"
 }
 
 // --- masking ----------------------------------------------------------------
@@ -1075,6 +1078,15 @@ func errText(err error) string {
 
 func (s *Server) ok(w http.ResponseWriter, r *http.Request, notice string) {
 	s.renderAdmin(w, r, &adminView{Notice: notice}, http.StatusOK)
+}
+
+// tomlHeader is the header line of a table. An id with a dot in it has to be
+// quoted, or it reads as a table inside another.
+func tomlHeader(id string) string {
+	if strings.Contains(id, ".") {
+		id = tomlString(id)
+	}
+	return "[" + id + "]"
 }
 
 // tomlString quotes a value for writing into a config file.
