@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1303,7 +1304,9 @@ func TestAnOperatorIsTiedToTheHostTheProviderAccepts(t *testing.T) {
 		return rec
 	}
 
-	const other = `other.example"<b>`
+	// Longer than the log keeps, and with characters it has to quote.
+	other := `other.example "x"` + strings.Repeat("a", maxClaimedIPBytes)
+	logged := "host " + strconv.Quote(other[:maxClaimedIPBytes]+"…") + ": "
 	refused := 0
 	for _, path := range append([]string{"/admin", "/admin/channels/ntfy/test", "/v1/recent"}, editPaths...) {
 		method, form := "POST", editForm(t, s, path)
@@ -1325,8 +1328,14 @@ func TestAnOperatorIsTiedToTheHostTheProviderAccepts(t *testing.T) {
 	}
 	for _, l := range lines {
 		detail, _ := l["detail"].(string)
-		if l["kind"] != "auth_fail" || l["actor"] != adminEmail || !strings.Contains(detail, hostReason) || !strings.Contains(detail, `host "other.example\"<b>"`) {
+		if l["kind"] != "auth_fail" || l["actor"] != adminEmail || !strings.Contains(detail, hostReason) || !strings.Contains(detail, logged) {
 			t.Errorf("logged %v", l)
+		}
+	}
+	metrics := s.Metrics.Render()
+	for _, want := range []string{`notify_recent_reads_total{outcome="forbidden"} 1`, "notify_auth_failures_total 0"} {
+		if !strings.Contains(metrics, want+"\n") {
+			t.Errorf("metrics lack %s", want)
 		}
 	}
 	if strings.Contains(ask("GET", "/", other, "", nil).Body.String(), `href="/admin"`) {

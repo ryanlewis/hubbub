@@ -104,16 +104,18 @@ func (t tailscale) Identify(r *http.Request) (Identity, bool) {
 	return Identity{Email: login, UserID: strconv.FormatInt(w.UserProfile.ID, 10)}, true
 }
 
-// tailscaleHosts is what an operator reads who used another address. It gives no
-// name: the hub's own is for whoever runs it to know.
-const tailscaleHosts = "in tailscale mode the dashboard answers only at this host's IP address, at localhost, or at its own Tailscale name; open it at one of those"
+// tailscaleHosts is what an operator reads who used another address. It does not
+// give the name. Nor does it send anyone to localhost or a LAN address: those
+// count, but a request made there directly has no tailnet peer to identify.
+const tailscaleHosts = "the dashboard does not answer at this address; open it at the host's Tailscale IP address or its Tailscale name"
 
 // RefuseHost ties an operator's identity to the addresses that are known to be
-// this host's own: any IP address, localhost, and the name the tailnet gives it.
+// this host's own: any IP address, localhost (the near end of a tunnel to it),
+// and the name the tailnet gives it.
 //
 // The name is asked for on each request that uses one, so a renamed node is
-// reachable under its new name at once. With no answer from tailscaled no name
-// is known, and an IP address still works.
+// reachable under its new name at once. If that lookup fails no name is known,
+// and only an IP address or localhost is accepted.
 func (t tailscale) RefuseHost(r *http.Request) string {
 	name, ip := parseHost(r.Host)
 	if ip || name == "localhost" || name != "" && slices.Contains(t.ownNames(r.Context()), name) {
@@ -160,6 +162,6 @@ func (tailscale) LoginURL(string) string { return "" }
 
 func (tailscale) Warning() string {
 	return "admin auth asks tailscaled who owns each request's peer address, so /admin answers only to people " +
-		"reaching this host over the tailnet, at its IP address or its own Tailscale name; allowed_emails holds Tailscale login names (e.g. user@github), " +
+		"reaching this host over the tailnet, at its Tailscale IP address or its Tailscale name; allowed_emails holds Tailscale login names (e.g. user@github), " +
 		"which are not always email addresses"
 }
