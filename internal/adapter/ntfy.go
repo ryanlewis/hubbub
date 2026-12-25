@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -198,9 +199,11 @@ func ParseRetryAfter(v string, fallback time.Duration) time.Duration {
 	if v == "" {
 		return fallback
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
-		if d := time.Duration(secs) * time.Second; d > 0 {
-			return d
+	if digits := strings.TrimPrefix(v, "+"); digits != "" && strings.Trim(digits, "0123456789") == "" {
+		// A number that is out of range comes back as the largest there is. The digits
+		// are checked here because that error comes before the one for a stray letter.
+		if secs, _ := strconv.ParseInt(digits, 10, 64); secs > 0 {
+			return time.Duration(min(secs, int64(math.MaxInt64/time.Second))) * time.Second
 		}
 		return fallback
 	}

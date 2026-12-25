@@ -121,7 +121,7 @@ func FuzzNtfyEncode(f *testing.F) {
 // A server that says when to come back is not asked before that, and one that says
 // nothing of use is given the fallback.
 func FuzzParseRetryAfter(f *testing.F) {
-	for _, v := range []string{"", " 120 ", "0", "-5", "+5", "1.5", "86400", "Wed, 21 Oct 2015 07:28:00 GMT", "Fri, 31 Dec 9999 23:59:59 GMT", "soon", "9223372036"} {
+	for _, v := range []string{"", " 120 ", "0", "-5", "+5", "1.5", "86400", "Wed, 21 Oct 2015 07:28:00 GMT", "Fri, 31 Dec 9999 23:59:59 GMT", "soon", "9223372036", "18446744074", "20000000000000000000A", "20000000000000000000+"} {
 		f.Add(v)
 	}
 	f.Fuzz(func(t *testing.T, v string) {

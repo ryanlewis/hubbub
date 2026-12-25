@@ -286,3 +286,20 @@ func TestParseRetryAfterNonPositiveFallsBack(t *testing.T) {
 		t.Errorf("ParseRetryAfter(\"12\") = %v, want 12s (a real delay is still honoured)", got)
 	}
 }
+
+// A number of seconds that no Duration can hold is as long as one can be, up to where
+// the caller caps it. It must not come out as a short wait.
+func TestParseRetryAfterTooLongIsNotShort(t *testing.T) {
+	const fallback = 30 * time.Second
+	for _, v := range []string{"9223372036", "9223372037", "18446744074", "+18446744074", "9223372036854775807", "99999999999999999999"} {
+		if got := ParseRetryAfter(v, fallback); got < 290*365*24*time.Hour {
+			t.Errorf("ParseRetryAfter(%q) = %v", v, got)
+		}
+	}
+	// Too long and not a number either.
+	for _, v := range []string{"20000000000000000000A", "20000000000000000000+", "-99999999999999999999", "1.5", "+"} {
+		if got := ParseRetryAfter(v, fallback); got != fallback {
+			t.Errorf("ParseRetryAfter(%q) = %v, want the %v fallback", v, got, fallback)
+		}
+	}
+}
