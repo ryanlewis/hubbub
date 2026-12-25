@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/ryanlewis/hubbub/internal/adapter"
 	"github.com/ryanlewis/hubbub/internal/adminauth"
@@ -132,6 +136,9 @@ type adminChannel struct {
 	Type    string
 	Enabled bool
 	Body    string // masked
+	// Editable is false for a block the editor cannot take apart. The page says
+	// so instead of offering a form whose text is not the block's.
+	Editable bool
 	// Grantees is who can currently send here. Shown on the row itself because
 	// it is the blast radius of the Delete button sitting next to it.
 	Grantees []string
@@ -235,7 +242,8 @@ func (s *Server) fillAdminState(v *adminView) error {
 			c.Type, c.Enabled = lc.Type, lc.Enabled
 		}
 		if body, err := tomledit.Body(chSrc, id); err == nil {
-			c.Body = string(maskSecrets(body))
+			body, err = maskSecrets(body)
+			c.Body, c.Editable = string(body), err == nil
 		}
 		v.Channels = append(v.Channels, c)
 	}
@@ -298,23 +306,107 @@ func prefixOf(key string) string {
 
 // --- masking ----------------------------------------------------------------
 
-// maskSecrets replaces credential values with a sentinel for display.
-// Only string values are masked: a non-string setting is not a password, and
-// replacing one would produce a body that no longer type-checks.
-func maskSecrets(body []byte) []byte {
-	out := make([]byte, 0, len(body))
-	last := 0
-	for _, k := range tomledit.KeyLines(body) {
-		if !secretish(k.Name) || !quotedValue(k.Value) || k.Value == maskedSecret {
+// maskSecrets replaces the credentials in a block's settings with a sentinel for
+// display, and touches nothing else, so that text sent back unchanged is the
+// text on disk. Only string values are masked: a non-string setting is not a
+// password, and replacing one would produce a body that no longer type-checks.
+func maskSecrets(body []byte) ([]byte, error) {
+	values, err := settingValues(body)
+	if err != nil {
+		return nil, err
+	}
+	var masks []settingValue
+	for _, v := range values {
+		if v.secret && quotedValue(v.raw) {
+			v.raw = maskedSecret
+			masks = append(masks, v)
+		}
+	}
+	return putValues(body, masks), nil
+}
+
+// settingValue is one value in a block's settings, as written.
+type settingValue struct {
+	start, end int
+	name       string // lower case, dotted where it is nested
+	raw        string
+	text       string // decoded, for a string
+	secret     bool
+	parked     bool // in a commented-out setting
+	from, to   int  // the whole setting it is part of, or the whole comment
+}
+
+// settingValues lists the values in a block's settings, commented-out ones
+// included. The elements of a list each have an entry, all under the list's
+// name.
+func settingValues(body []byte) ([]settingValue, error) {
+	var doc map[string]any
+	if _, err := toml.Decode(string(body), &doc); err != nil {
+		return nil, err
+	}
+	tokens, err := tomledit.Tokens(body)
+	if err != nil {
+		return nil, err
+	}
+	first, last := map[string]int{}, map[string]int{}
+	for _, t := range tokens {
+		if t.Path != nil {
+			if _, seen := first[t.Path[0]]; !seen {
+				first[t.Path[0]] = t.Start
+			}
+			last[t.Path[0]] = t.End
+		}
+	}
+	var out []settingValue
+	for _, t := range tokens {
+		raw := string(body[t.Start:t.End])
+		if t.Comment {
+			// Only a comment with its line to itself is a setting commented out.
+			// One beside a setting is a note, whatever it says.
+			if t.Path != nil {
+				continue
+			}
+			at, values := parkedValues(raw)
+			for _, v := range values {
+				v.start, v.end, v.parked = v.start+t.Start+at, v.end+t.Start+at, true
+				v.from, v.to = t.Start, t.End
+				out = append(out, v)
+			}
 			continue
 		}
-		// k.End covers the whole assignment, so a value written across several
-		// lines collapses to this one masked line. Replacing only its first line
-		// would leave the rest of the secret in the textarea *and* leave behind a
-		// dangling `"""` that no longer parses.
-		out = append(out, body[last:k.Start]...)
-		out = append(out, []byte(k.Name+" = "+maskedSecret+"\n")...)
-		last = k.End
+		v := settingValue{
+			start: t.Start, end: t.End, raw: raw,
+			name:   strings.ToLower(strings.Join(t.Path, ".")),
+			secret: slices.ContainsFunc(t.Path, secretish),
+			from:   first[t.Path[0]],
+			to:     last[t.Path[0]],
+		}
+		if _, err := toml.Decode("v = "+raw, &doc); err != nil {
+			return nil, err
+		}
+		v.text, _ = doc["v"].(string)
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// parkedValues reads a comment as a commented-out setting, and returns none when
+// it is prose. The offset is where in the comment the setting starts.
+func parkedValues(comment string) (offset int, values []settingValue) {
+	text := strings.TrimLeft(comment, "# \t")
+	if text != "" {
+		values, _ = settingValues([]byte(text))
+	}
+	return len(comment) - len(text), values
+}
+
+// putValues writes each value's raw text at its place in body.
+func putValues(body []byte, values []settingValue) []byte {
+	var out []byte
+	last := 0
+	for _, v := range values {
+		out = append(append(out, body[last:v.start]...), v.raw...)
+		last = v.end
 	}
 	return append(out, body[last:]...)
 }
@@ -389,33 +481,147 @@ func maskCallerValue(name, raw string) string {
 func maskDiff(d []confedit.DiffLine, mask lineMask) []confedit.DiffLine {
 	out := make([]confedit.DiffLine, len(d))
 	for i, l := range d {
-		out[i] = confedit.DiffLine{Op: l.Op, Text: string(tomledit.MaskStrings([]byte(l.Text), mask))}
+		text := tomledit.MaskStrings([]byte(l.Text), mask)
+		// MaskStrings leaves comments alone, and a setting that is commented out
+		// is in one.
+		if strings.HasPrefix(strings.TrimSpace(l.Text), "#") {
+			if masked, err := maskSecrets(text); err == nil {
+				text = masked
+			}
+		}
+		out[i] = confedit.DiffLine{Op: l.Op, Text: string(text)}
 	}
 	return out
 }
 
-// unmaskSecrets puts real values back where the operator left the mask alone.
-func unmaskSecrets(submitted, original []byte) ([]byte, error) {
-	originals := map[string]string{}
-	for _, k := range tomledit.KeyLines(original) {
-		originals[k.Name] = k.Value
+// unmaskSecrets puts real values back where the operator left the mask alone,
+// in a setting or in one they have commented out. page is what the editor
+// showed for original.
+//
+// A mask with no one value to stand for is refused, and so is any other bullet
+// that was not on the page: it may be what is left of a mask, and what it stood
+// for would be gone. The alternative is to guess, and a wrong guess writes over
+// the only copy of the credential.
+func unmaskSecrets(submitted, page, original, src []byte) ([]byte, error) {
+	onDisk, err := settingValues(original)
+	if err != nil {
+		return nil, err
+	}
+	shown, err := settingValues(page)
+	if err != nil {
+		return nil, err
+	}
+	values, err := settingValues(submitted)
+	if err != nil {
+		return nil, fmt.Errorf("your edit: %w", err)
 	}
 
-	out := make([]byte, 0, len(submitted))
-	last := 0
-	for _, k := range tomledit.KeyLines(submitted) {
-		if k.Value != maskedSecret {
+	// What each mask on the page stood for, in order, and what is left of them.
+	stored, before, after := map[string][]settingValue{}, map[string][]settingValue{}, map[string][]settingValue{}
+	var pageMasks, masks []settingValue
+	for i, v := range shown {
+		if v.text == maskedValue {
+			pageMasks = append(pageMasks, v)
+			stored[v.name] = append(stored[v.name], onDisk[i])
+			before[v.name] = append(before[v.name], v)
+		}
+	}
+	for _, v := range values {
+		if v.text == maskedValue {
+			masks = append(masks, v)
+			after[v.name] = append(after[v.name], v)
+		} else if v.secret && strings.Contains(v.text, "•") {
+			return nil, fmt.Errorf("%s has a • in it — type the whole value, put back %s to keep the one on disk, or edit the file by hand if the • belongs there", v.name, maskedSecret)
+		}
+	}
+
+	if line, found := strayBullet(blankOut(submitted, masks), blankOut(page, pageMasks)); found {
+		return nil, fmt.Errorf("%s has a • that would be saved as it is, and a hidden value may be lost with it — keep %s as the whole value of a setting, "+
+			"or of one commented out on its own line, or edit the file by hand", placeOf(submitted, line), maskedSecret)
+	}
+
+	used := map[string]int{}
+	for i, m := range masks {
+		have := stored[m.name]
+		if len(have) == 0 {
+			return nil, fmt.Errorf("%s was left as %s but has no value on disk to keep — type a real one", m.name, maskedSecret)
+		}
+		// One value can only be the one meant. Several look alike on the page,
+		// so they are kept only where nothing around them has changed either.
+		if len(after[m.name]) != len(have) ||
+			len(have) > 1 && !bytes.Equal(linesAround(page, before[m.name]), linesAround(submitted, after[m.name])) {
+			return nil, fmt.Errorf("%s: it is not clear which hidden value each %s stands for — type them in full, or edit the file by hand",
+				m.name, maskedSecret)
+		}
+		v := have[used[m.name]]
+		used[m.name]++
+		if v.secret && !m.parked && strings.Contains(v.text, maskedValue) {
+			return nil, fmt.Errorf("%s holds the mask on disk rather than a credential — type the real one", m.name)
+		}
+		// Written back with other line endings, it would be another value.
+		if tomledit.Normalise(v.raw, src) != v.raw {
+			return nil, fmt.Errorf("%s mixes line endings on disk and cannot be kept from here — edit the file by hand", m.name)
+		}
+		masks[i].raw = v.raw
+		if m.parked && strings.Contains(v.raw, "\n") {
+			masks[i].raw = tomlString(v.text) // a comment is one line
+		}
+	}
+	return putValues(submitted, masks), nil
+}
+
+// blankOut returns body with nothing where each of these values is.
+func blankOut(body []byte, values []settingValue) []byte {
+	values = slices.Clone(values)
+	for i := range values {
+		values[i].raw = ""
+	}
+	return putValues(body, values)
+}
+
+// linesAround returns the lines from the first of these values' settings to the
+// last.
+func linesAround(body []byte, values []settingValue) []byte {
+	from, to := len(body), 0
+	for _, v := range values {
+		from, to = min(from, v.from), max(to, v.to)
+	}
+	from = bytes.LastIndexByte(body[:from], '\n') + 1
+	if n := bytes.IndexByte(body[to:], '\n'); n >= 0 {
+		return body[from : to+n]
+	}
+	return body[from:]
+}
+
+// strayBullet returns the line a bullet is on when that line was not on the page.
+// Lines are taken in order, each once, so a copy of one that was there does not
+// pass for it.
+func strayBullet(text, page []byte) (line int, found bool) {
+	left := strings.Split(string(page), "\n")
+	for n, l := range strings.Split(string(text), "\n") {
+		if !strings.Contains(l, "•") {
 			continue
 		}
-		real, ok := originals[k.Name]
-		if !ok {
-			return nil, fmt.Errorf("%s was left as %s but has no value on disk to keep — type a real one", k.Name, maskedSecret)
+		i := slices.Index(left, l)
+		if i < 0 {
+			return n + 1, true
 		}
-		out = append(out, submitted[last:k.Start]...)
-		out = append(out, []byte(k.Name+" = "+real+"\n")...)
-		last = k.End
+		left = left[i+1:]
 	}
-	return append(out, submitted[last:]...), nil
+	return 0, false
+}
+
+// placeOf names a line of a block's settings, with the setting it belongs to if
+// there is one.
+func placeOf(body []byte, line int) string {
+	tokens, _ := tomledit.Tokens(body) // the line number is enough without them
+	for _, t := range tokens {
+		first := 1 + bytes.Count(body[:t.Start], []byte("\n"))
+		if last := first + bytes.Count(body[t.Start:t.End], []byte("\n")); first <= line && line <= last && t.Path != nil {
+			return fmt.Sprintf("%s (line %d)", strings.Join(t.Path, "."), line)
+		}
+	}
+	return fmt.Sprintf("line %d", line)
 }
 
 // --- helpers ----------------------------------------------------------------

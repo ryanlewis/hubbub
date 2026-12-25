@@ -401,15 +401,21 @@ label.grant:has(input:checked) .paused { color: inherit; }
   {{if eq $.Editing .ID}}
   <div class="field">
     <span class="flabel">Settings · channels.toml</span>
+    {{if .Editable}}
     <form method="post" action="/admin/channels/{{.ID}}/settings">
       <input type="hidden" name="etag" value="{{$.ChansETag}}">
-      <textarea name="body" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Settings for {{.ID}}">{{.Body}}</textarea>
+      <textarea name="body" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Settings for {{.ID}}">
+{{/* The parser drops a newline right after the tag, so the body's own first
+     one needs this in front of it. */}}{{.Body}}</textarea>
       <span class="grp">
         <button type="submit" class="btn primary">Review change</button>
         <a class="btn" href="/admin#ch-{{.ID}}">Close</a>
       </span>
       <p class="hint">Credentials show as ••••••••; leave one alone to keep the value on disk. The <code>[{{.ID}}]</code> header is not editable here — renaming a channel would delete its spool.</p>
     </form>
+    {{else}}
+    <p class="hint">This block is written in a way that cannot be edited here. Edit channels.toml by hand instead.</p>
+    {{end}}
   </div>
   {{end}}
 </div>

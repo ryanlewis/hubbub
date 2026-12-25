@@ -19,6 +19,7 @@ package tomledit
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -437,13 +438,32 @@ func Body(src []byte, id string) ([]byte, error) {
 
 // ReplaceBody swaps a table's body, leaving its header, its leading comments
 // and every other byte of the file untouched.
+//
+// A block ends at a blank line with only comments after it. Comments at the end
+// of the new body are the block's own, and past that line the next edit would
+// not find them, so the blank lines above them are taken out.
 func ReplaceBody(src []byte, id string, body []byte) ([]byte, error) {
 	start, end, err := BodySpan(src, id)
 	if err != nil {
 		return nil, err
 	}
 	body = normalise(body, dominantEOL(src))
-	return splice(src, start, end, body), nil
+	for {
+		out := splice(src, start, end, body)
+		in, err := Body(out, id)
+		if err != nil || !bytes.HasPrefix(body, in) {
+			return nil, fmt.Errorf("the new settings do not read back as the %q block: %w", id, cmp.Or(err, ErrUnsupported))
+		}
+		rest := body[len(in):]
+		comments := bytes.TrimLeft(rest, " \t\r\n")
+		if len(comments) == 0 {
+			return out, nil
+		}
+		if len(comments) == len(rest) {
+			return nil, fmt.Errorf("%w: the end of the new settings would be left outside the %q block", ErrUnsupported, id)
+		}
+		body = slices.Concat(in, comments)
+	}
 }
 
 // ReplaceBlock swaps a table's whole block.
@@ -548,8 +568,7 @@ type KeyLine struct {
 // they belong to is not finished until they are done.
 //
 // Spans have to cover the whole value or a caller that rewrites one will leave
-// the tail of the old value behind. For the dashboard's masking that tail is a
-// credential it just claimed to have hidden.
+// the tail of the old value behind.
 func logicalEnd(lines []line, i int) int {
 	end := lines[i].end
 	for j := i + 1; j < len(lines) && !lines[j].structural; j++ {
@@ -562,9 +581,7 @@ func logicalEnd(lines []line, i int) int {
 //
 // Structural is the operative word: a commented-out `# password = "..."` is
 // not an assignment, and neither is a line inside a multi-line string that
-// happens to contain an equals sign. The dashboard uses this to mask
-// credentials before putting a channel's settings in a browser, so a missed
-// line is a leaked password and a false positive is a corrupted script body.
+// happens to contain an equals sign.
 func KeyLines(body []byte) []KeyLine {
 	var out []KeyLine
 	lines := scan(body)
