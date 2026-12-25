@@ -79,7 +79,7 @@ func (s *Server) handleRecent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q, err := parseRecentQuery(r.URL.Query())
+	q, err := parseRecentQuery(r.URL.RawQuery)
 	if err != nil {
 		s.Metrics.RecentRead("rejected")
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -230,9 +230,16 @@ func (s *Server) denyRecent(w http.ResponseWriter, r *http.Request, callerID, ou
 // decoder's DisallowUnknownFields: a misspelled `chanel=` that silently returns
 // every channel is a filter a caller believes is applied. The error names what
 // is accepted, since there is no request body whose 400 would explain itself.
-func parseRecentQuery(values url.Values) (dlog.Query, error) {
+//
+// It takes the raw string because URL.Query leaves out what does not parse and says
+// nothing: another filter that is not applied.
+func parseRecentQuery(raw string) (dlog.Query, error) {
 	q := dlog.Query{Limit: recentDefaultLimit}
 
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return q, fmt.Errorf("query string does not parse: %w", err)
+	}
 	for name := range values {
 		if !slices.Contains(recentParams, name) {
 			return q, fmt.Errorf("unknown query parameter %q (accepted: %s)", name, strings.Join(recentParams, ", "))

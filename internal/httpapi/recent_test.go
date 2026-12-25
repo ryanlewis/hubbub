@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -211,6 +213,13 @@ func TestRecentQueryValidation(t *testing.T) {
 		// A misspelled filter that silently returns everything is a filter the
 		// caller believes is applied.
 		{"unknown parameter", "/v1/recent?chanel=ntfy", http.StatusBadRequest},
+		// So is one left out because it did not parse.
+		{"bad escape", "/v1/recent?channel=%zz", http.StatusBadRequest},
+		{"semicolon", "/v1/recent?channel=ntfy;limit=5", http.StatusBadRequest},
+		{"bad escape after a good parameter", "/v1/recent?limit=5&channel=%zz", http.StatusBadRequest},
+		{"escaped semicolon", "/v1/recent?channel=ntfy%3Blimit=5", http.StatusOK},
+		{"repeated, first one good", "/v1/recent?limit=5&limit=lots", http.StatusOK},
+		{"repeated, first one bad", "/v1/recent?limit=lots&limit=5", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, _ := getRecent(t, s, tc.query, readerKey)
@@ -218,6 +227,9 @@ func TestRecentQueryValidation(t *testing.T) {
 				t.Errorf("%s = %d, want %d (body %s)", tc.query, rec.Code, tc.want, rec.Body)
 			}
 		})
+	}
+	if got, want := s.Metrics.Render(), `notify_recent_reads_total{outcome="rejected"} 9`; !strings.Contains(got, want) {
+		t.Errorf("missing %q in:\n%s", want, got)
 	}
 }
 
@@ -390,6 +402,63 @@ func TestRecentTimestampsWorkAsACursor(t *testing.T) {
 	}
 	if got, _ := items[0].(map[string]any)["title"].(string); got != "two" {
 		t.Errorf("title = %q, want the one sent after the cursor", got)
+	}
+}
+
+// The documented recipe, by a real poller, over a clock that goes back an hour: a
+// delivery comes back until the clock has caught up, but none stays away.
+func TestRecentPollingWhenTheClockGoesBack(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer up.Close()
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			// Opening a log whose last line is an hour ahead is the clock going back.
+			ahead := time.Now().UTC().Add(time.Hour)
+			line := `{"ts":"` + ahead.Format(time.RFC3339Nano) + `","kind":"request","requestId":"r_0","callerId":"dev","channels":{"ntfy":"ok"},"title":"before"}` + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "delivery.log"), []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s := newTestServerWithKeys(t, dir, up.URL, "", recentKeys)
+
+			since, told := "", map[string]bool{}
+			poll := func() {
+				t.Helper()
+				rec, body := getRecent(t, s, "/v1/recent?since="+url.QueryEscape(since), readerKey)
+				if rec.Code != http.StatusOK || body["truncated"] != false {
+					t.Fatalf("poll = %d %s", rec.Code, rec.Body)
+				}
+				items, _ := body["items"].([]any)
+				for _, item := range items {
+					item, _ := item.(map[string]any)
+					title, _ := item["title"].(string)
+					told[title] = true
+					for _, field := range []string{"ts", "settledAt"} {
+						if at, _ := item[field].(string); at > since {
+							since = at
+						}
+					}
+				}
+			}
+			send := func(title string) {
+				post(t, s.PublicMux(), "/v1/notify", devKey, `{"title":"`+title+`","message":"m"}`)
+			}
+
+			poll()
+			send("after the step")
+			if restart {
+				s = newTestServerWithKeys(t, dir, up.URL, "", recentKeys)
+			}
+			send("before the poll")
+			poll()
+			send("after the poll")
+			poll()
+			for _, title := range []string{"before", "after the step", "before the poll", "after the poll"} {
+				if !told[title] {
+					t.Errorf("the poller was never told of %q", title)
+				}
+			}
+		})
 	}
 }
 

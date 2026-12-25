@@ -458,9 +458,9 @@ func TestSinceRoundTripsAtTheEmittedPrecision(t *testing.T) {
 	}
 }
 
-// Ordering by accept time and paging by accept time are different questions: an
-// outcome settled hours later must still reach a caller whose cursor has long
-// passed the accept time, or the endpoint never reports the failure it exists
+// Ordering by Time and paging by Time are different questions: an outcome
+// settled hours later must still reach a caller whose cursor has long passed
+// the request line, or the endpoint never reports the failure it exists
 // to report.
 func TestSinceFollowsLateSettledOutcomes(t *testing.T) {
 	l := openTestLog(t)
@@ -492,7 +492,7 @@ func TestSinceFollowsLateSettledOutcomes(t *testing.T) {
 	}
 	// Still displayed where it happened, not where it settled.
 	if !page.Deliveries[0].Time.Equal(at(1)) {
-		t.Errorf("ts = %v, want the accept time", page.Deliveries[0].Time)
+		t.Errorf("ts = %v, want the request line's time", page.Deliveries[0].Time)
 	}
 }
 

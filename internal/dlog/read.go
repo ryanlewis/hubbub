@@ -34,11 +34,13 @@ const (
 	// therefore the precision Query.Since is compared at.
 	//
 	// The two must agree exactly or the documented cursor idiom — poll again
-	// with the newest ts you hold — silently misbehaves: comparing a stored
-	// nanosecond time against a cursor the caller round-tripped through a
+	// with the newest ts or settledAt you hold — silently misbehaves: comparing a
+	// stored nanosecond time against a cursor the caller round-tripped through a
 	// coarser format leaves the boundary row strictly after it, so it comes back
-	// on every poll for ever. Milliseconds are fine for a delivery log and keep
-	// the emitted string a fixed width.
+	// on every poll for ever. The idiom also needs a line written after a read to
+	// be at least one of these later than what was read, which Logger.stamp sees
+	// to. Milliseconds are fine for a delivery log and keep the emitted string a
+	// fixed width.
 	timeResolution = time.Millisecond
 )
 
@@ -46,10 +48,12 @@ const (
 // recent-deliveries reader wants, rather than the two log lines it comes from.
 // A fan-out to three channels is three of these.
 type Delivery struct {
-	// Time is when the notification was accepted — not when a retry finally
-	// settled it. This is what a reader orders by: re-dating a message to the
-	// moment a retry succeeded would shuffle it to the top of the list hours
-	// after anyone cared.
+	// Time is when the notification was answered and logged, at most a response
+	// window after it came in — not when a retry finally settled it. This is what
+	// a reader orders by: re-dating a message to the moment a retry succeeded
+	// would shuffle it to the top of the list hours after anyone cared. It is not
+	// the moment of accepting either: that one passes before the line can be read,
+	// and a poller may have moved on beyond it by then.
 	Time time.Time
 	// Settled is when a later terminal line fixed the outcome, zero if none
 	// did. Kept apart from Time so the two questions a caller has — when was
@@ -62,12 +66,15 @@ type Delivery struct {
 	Title     string
 	Priority  string
 	Outcome   string
+	// setBack is the latest time the clock had been at before it was set back, if it
+	// was before this delivery last changed.
+	setBack time.Time
 }
 
 // Changed is when this delivery last changed, which is what Since filters on.
 //
-// Ordering by accept time and paging by accept time are not the same thing: a
-// message accepted at 09:00 and settled `failed` at 11:00 would be invisible for
+// Ordering by Time and paging by Time are not the same thing: a message
+// logged at 09:00 and settled `failed` at 11:00 would be invisible for
 // ever to a caller whose cursor had already passed 09:00, so the outcome the
 // whole endpoint exists to report would never arrive.
 func (d Delivery) Changed() time.Time {
@@ -77,14 +84,22 @@ func (d Delivery) Changed() time.Time {
 	return d.Time
 }
 
+// changedSince reports whether a reader who has been given everything up to since may
+// not know of this delivery as it is now. Times do not tell for one that changed after
+// the clock was set back from since or later: since may be from before that. It counts
+// as changed, and may be given twice. Left out, it would never be given at all.
+func (d Delivery) changedSince(since time.Time) bool {
+	return d.Changed().After(since) || !d.setBack.Before(since)
+}
+
 // Query narrows what Recent returns. The zero value means "everything in the
 // window".
 type Query struct {
 	// Limit caps how many are returned, newest first. Zero means no cap beyond
 	// the window itself.
 	Limit int
-	// Since drops anything that has not changed since this instant. Zero means
-	// no floor.
+	// Since drops anything that has not changed since this instant, as far as the
+	// log can tell: see changedSince. Zero means no floor.
 	Since time.Time
 	// Channel, if set, keeps only that channel's deliveries.
 	Channel string
@@ -147,6 +162,7 @@ func (l *Logger) tail(max int64) (buf []byte, partial, more bool, err error) {
 	// every notification the hub is trying to log, including the terminal lines
 	// that fsync under it.
 	l.mu.Lock()
+	l.read = true
 	st, err := l.f.Stat()
 	l.mu.Unlock()
 	if err != nil {
@@ -201,6 +217,9 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 	// otherwise read as one of these and stamp with a fabricated settle time —
 	// is left alone instead.
 	awaiting := map[[2]string]bool{}
+	// Only a step the log follows counts. Logs from before there was a maxHold have
+	// lines out of order by the time one took to write.
+	var last, setBack time.Time
 
 	for _, line := range lines {
 		if strings.TrimSpace(line) == "" {
@@ -213,6 +232,13 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 		// a write caught in flight, which the next read will see whole.
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			continue
+		}
+
+		if !r.Time.IsZero() {
+			if last.Sub(r.Time) > maxHold && last.After(setBack) {
+				setBack = last.Truncate(timeResolution)
+			}
+			last = r.Time
 		}
 
 		switch r.Kind {
@@ -238,7 +264,7 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 					// Fill in the context the terminal line had no room for and
 					// keep the settled outcome, which is the newer truth.
 					out[i].Settled, out[i].Time = out[i].Time, r.Time.Truncate(timeResolution)
-					out[i].Title, out[i].Priority = r.Title, r.Priority
+					out[i].Title, out[i].Priority, out[i].setBack = r.Title, r.Priority, setBack
 					if out[i].CallerID == "" {
 						out[i].CallerID = r.CallerID
 					}
@@ -254,6 +280,7 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 					Title:     r.Title,
 					Priority:  r.Priority,
 					Outcome:   r.Channels[ch],
+					setBack:   setBack,
 				})
 			}
 		case "terminal":
@@ -261,6 +288,7 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 			if i, ok := index[key]; ok {
 				out[i].Outcome = r.Outcome
 				out[i].Settled = r.Time.Truncate(timeResolution)
+				out[i].setBack = setBack
 				continue
 			}
 			// Indexed as well as appended, so a request line arriving after its
@@ -273,6 +301,7 @@ func parseRecent(buf []byte, partial bool, q Query) Page {
 				CallerID:  r.CallerID,
 				Channel:   r.Channel,
 				Outcome:   r.Outcome,
+				setBack:   setBack,
 			})
 		}
 		// Everything else — auth_fail, admin, read, rate-capped requests —
@@ -294,15 +323,15 @@ func page(in []Delivery, q Query) Page {
 		if q.Channel != "" && d.Channel != q.Channel {
 			continue
 		}
-		if !q.Since.IsZero() && !d.Changed().After(since) {
+		if !q.Since.IsZero() && !d.changedSince(since) {
 			continue
 		}
 		out = append(out, d)
 	}
 	// Walking backwards above already put the newest first for an append-only
-	// log; the sort is for the clock, which can step back over a restart or an
-	// NTP correction. Stable, so lines sharing a timestamp keep the reversed
-	// file order rather than being shuffled.
+	// log; the sort is for the clock, which can have been set back by more than
+	// maxHold. Stable, so lines sharing a timestamp keep the reversed file order
+	// rather than being shuffled.
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 
 	p := Page{Deliveries: out}
