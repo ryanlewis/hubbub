@@ -18,6 +18,7 @@ type Token struct {
 	Comment bool
 	Inside  bool     // a comment within a value, not after it
 	Table   []string // for a comment on its own, the table it is in
+	Above   []string // and the table it stands directly above, if any
 }
 
 // Tokens lists every value and comment in a file, in order.
@@ -38,12 +39,16 @@ func Tokens(src []byte) ([]Token, error) {
 			return w.out, nil
 		}
 		if w.peek() == '[' {
+			next, before := w.i, len(w.out)
 			for w.peek() == '[' {
 				w.i++
 			}
 			path, err := w.name()
 			if err != nil {
 				return nil, err
+			}
+			for i := before - 1; i >= 0 && w.out[i].Path == nil && bytes.Count(src[w.out[i].End:next], []byte("\n")) == 1; i-- {
+				w.out[i].Above, next = path, w.out[i].Start
 			}
 			w.table = path
 			for w.peek() == ']' {
