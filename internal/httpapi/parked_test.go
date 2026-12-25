@@ -122,6 +122,27 @@ func TestAChannelWithATableInsideItIsNotOffered(t *testing.T) {
 	}
 }
 
+// Whether all of a channel's settings are under its header cannot be told in a
+// file that does not parse, wherever the fault is.
+func TestAFileThatDoesNotParseOffersNoSettings(t *testing.T) {
+	const push = "[push]\ntype = \"smtp\"\nenabled = false\nusername = \"one-t0ken-value\"\n"
+	const other = "[other]\ntype = \"ntfy\"\n"
+	for name, src := range map[string]string{
+		"a broken line":      push + "[other]\ntype = \n",
+		"a table twice":      other + push + other,
+		"an unclosed string": "[other]\ntoken = \"abc\n" + push,
+	} {
+		s, _, chansPath := adminServer(t)
+		writeFile(t, chansPath, src)
+		if body, ok := openEditor(t, s, "push"); ok {
+			t.Errorf("%s: offered %q", name, body)
+		}
+		if rec := saveSettings(t, s, "push", "type = \"smtp\"\n", true); rec.Code != http.StatusBadRequest || read(t, chansPath) != src {
+			t.Errorf("%s: a save sent anyway: %d %q", name, rec.Code, banner(rec))
+		}
+	}
+}
+
 // parkedFile writes channels whose user names may repeat a password commented
 // out somewhere, and says for each channel what must not be on a page.
 func parkedFile(m *rand.Rand, ids []string) (src string, hidden map[string][]string) {

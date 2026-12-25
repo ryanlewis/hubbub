@@ -39,7 +39,7 @@ func Tokens(src []byte) ([]Token, error) {
 			return w.out, nil
 		}
 		if w.peek() == '[' {
-			next := w.i
+			next, before := w.i, len(w.out)
 			for w.peek() == '[' {
 				w.i++
 			}
@@ -47,7 +47,7 @@ func Tokens(src []byte) ([]Token, error) {
 			if err != nil {
 				return nil, err
 			}
-			for i := len(w.out) - 1; i >= 0 && w.out[i].Path == nil && bytes.Count(src[w.out[i].End:next], []byte("\n")) == 1; i-- {
+			for i := before - 1; i >= 0 && w.out[i].Path == nil && bytes.Count(src[w.out[i].End:next], []byte("\n")) == 1; i-- {
 				w.out[i].Above, next = path, w.out[i].Start
 			}
 			w.table = path

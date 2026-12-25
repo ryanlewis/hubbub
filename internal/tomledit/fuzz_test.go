@@ -28,6 +28,7 @@ var fuzzSeeds = [][]string{
 	{"[[", "'", "'", "]]", "\n", "a = ", "[[", "'", "'", "]]", "\n"},
 	{"a = ", "1", "\n", "[", `"q"`, ".", "x", "]", "\n", "a = ", "1", "\n", "[", `"`, `"`, "]", "\n", "a = ", "1"},
 	{"a = ", "1", "\n", "[", `"`, "x", ".", "x", `"`, "]", "\n", "a = ", "1", "\n", "[", "x", ".", "x", "]", "\n"},
+	{"#", "x", "\n", "[", "x", "#", "x", "\n"},
 }
 
 // addSeeds and fuzzFile turn between tokens and the bytes the fuzzer works on.
@@ -59,11 +60,11 @@ func FuzzTokensAgreeWithParser(f *testing.F) {
 	addSeeds(f)
 	f.Fuzz(func(t *testing.T, picks []byte) {
 		src := fuzzFile(picks)
+		tokens, err := Tokens(src) // first, as it has to cope with what is not legal
 		var file, marked map[string]any
 		if _, err := toml.Decode(string(src), &file); err != nil {
 			return
 		}
-		tokens, err := Tokens(src)
 		if err != nil {
 			t.Fatalf("%v\n%q", err, src)
 		}

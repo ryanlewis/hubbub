@@ -932,6 +932,14 @@ func TestUnchangedValuesCompareEqual(t *testing.T) {
 	}
 }
 
+// Text that is not legal gets an answer or an error, whichever, but has to get one.
+func TestTokensOnACommentInsideAHeader(t *testing.T) {
+	for _, src := range []string{"[a # foo\n", "# b\n[a # foo\n", "[ # foo\n", "[a. # foo\n", "[[a # foo\n]]\n", "[a] # foo"} {
+		_, err := Tokens([]byte(src))
+		t.Logf("%q: %v", src, err)
+	}
+}
+
 // What a comment belongs to decides whether it can be a setting commented out:
 // only one with a line of its own can.
 func TestTokensPlaceComments(t *testing.T) {
