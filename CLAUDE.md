@@ -17,7 +17,7 @@ go test ./...
 go test -race ./...          # workers + atomic config swaps; run before shipping outbox changes
 go vet ./...
 go run . -config example/hubbub.toml
-GOOS=linux GOARCH=amd64 go build -o hubbub .   # deploy build; pure stdlib, no CGO
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags -w -o hubbub .   # deploy build, static
 ```
 
 Single test / single package:
@@ -35,7 +35,7 @@ loads it, so a broken example fails the test suite.
 - **Effectively stdlib.** One dependency, deliberately: `BurntSushi/toml`, for
   config UX (comments in hand-edited operational files). It is itself
   dependency-free. Nothing else goes in without a design change first; the
-  planned `exec` adapter is the extension point, not libraries.
+  `exec` adapter is the extension point, not libraries.
 - **Platform-agnostic core.** Anything host- or provider-specific is an adapter
   or a config value. No hostnames, no tailnet names, no particular heartbeat
   provider baked into code.
@@ -63,8 +63,10 @@ the hand-off type, built in `main.go`.
 ### Request path (`internal/httpapi/server.go`)
 
 `handleNotify` runs a fixed order that other code depends on: authenticate →
-global rate cap → strict JSON decode (`DisallowUnknownFields`) → priority parse
-→ channel selection → sanitise + validate → `dispatch`.
+strict JSON decode (`DisallowUnknownFields`) → priority parse → channel
+selection → sanitise + validate → global rate cap → `dispatch`. The cap comes
+after everything that can answer 4xx because every key shares it: a rejected
+request must not use up another caller's sends.
 
 Channel selection is the permission boundary. A key's `channels` list *is* its
 delivery set; a request's `channels` array narrows and never widens (naming an
@@ -93,9 +95,10 @@ spec follows.
   settle the backlog and remove the spool dir. Disabled channels must still be
   passed in, or the engine can't tell "paused" from "removed". A completely
   empty set purges nothing: the spools stay, and the TTL sweep settles them.
-- One `worker` goroutine per channel instance, strictly serial: per-channel
-  ordering is free, cooldown/pacing state lives in one goroutine, and shell-out
-  adapters never race themselves. Stopping a worker never cancels the send it is
+- One `worker` goroutine per channel instance, strictly serial:
+  cooldown/pacing state lives in one goroutine, shell-out adapters never race
+  themselves, and alerts go out in order, except that newer ones overtake one
+  waiting for its retry. Stopping a worker never cancels the send it is
   on: `drain` waits for it, then cuts it off when the caller's grace runs out. A
   verdict that arrives after the stop is recorded like any other; a cut-off send
   has none, and its message stays spooled untouched.
@@ -174,8 +177,10 @@ validation in the factory, and a `Send` that returns `nil` or one of the three
 `SendError` constructors. Add `.NotDelivered()` where the message has certainly not
 arrived; without it, a direct send reports the outcome as unknown, and that is the
 safe mistake. Fit-to-channel truncation is the adapter's job
-(`notify.TruncateBytes`) — ingest caps are deliberately generous. Nothing else
-needs touching: `channels.toml` picks it up by `type`.
+(`notify.TruncateBytes`) — ingest caps are deliberately generous. Then put each
+setting on the public list (`channelSettings` in `internal/httpapi/admin.go`) or on
+the hidden one in `TestEveryAdapterSettingIsClassified`; one on neither is masked on
+the dashboard, and that test fails. `channels.toml` picks the adapter up by `type`.
 
 ## Conventions
 
@@ -188,6 +193,9 @@ needs touching: `channels.toml` picks it up by `type`.
   and never trusts it.
 - Tests use a scripted `fakeAdapter` and assert on the JSONL delivery log rather
   than on internals; new outbox behaviour should be provable that way too.
+- A parallel test that sends over HTTP needs a transport of its own. Closing any
+  `httptest.Server` closes the idle connections of `http.DefaultTransport`, which
+  can break the reply another test is waiting for.
 
 ## Commits
 
